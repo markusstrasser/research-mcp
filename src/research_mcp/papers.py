@@ -17,6 +17,8 @@ import re
 import shutil
 import tempfile
 import urllib.request
+import urllib.parse
+import json
 from pathlib import Path
 from typing import Optional
 
@@ -61,6 +63,26 @@ def _auto_parse_enabled() -> bool:
     )
 
 
+_UNPAYWALL_EMAIL = os.environ.get("UNPAYWALL_EMAIL", "markus@synthoria.bio")
+
+
+def _unpaywall_pdf_url(doi: Optional[str]) -> Optional[str]:
+    """Best open-access PDF URL for a DOI via the Unpaywall API ($0, no key — just an email).
+    Covers OA papers (eLife, Frontiers, bioRxiv, PMC) that Sci-Hub does not serve."""
+    if not doi:
+        return None
+    try:
+        url = f"https://api.unpaywall.org/v2/{urllib.parse.quote(doi)}?email={_UNPAYWALL_EMAIL}"
+        req = urllib.request.Request(url, headers={"User-Agent": "research-mcp/0.2"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        loc = data.get("best_oa_location") or {}
+        return loc.get("url_for_pdf") or None
+    except Exception as e:
+        logger.debug("unpaywall lookup failed for %s: %s", doi, e)
+        return None
+
+
 def download_paper(doi: str) -> Optional[str]:
     """Download a paper by DOI and ingest into the canonical store.
 
@@ -87,6 +109,10 @@ def download_paper(doi: str) -> Optional[str]:
                 pdf_path = _try_scihub(doi, base_url, dest)
                 if pdf_path:
                     break
+        if not pdf_path:  # unpaywall: best OA PDF (eLife/Frontiers/bioRxiv/PMC that Sci-Hub lacks)
+            ua_url = _unpaywall_pdf_url(doi)
+            if ua_url:
+                pdf_path = _download_url(ua_url, dest)
         if not pdf_path:
             pdf_path = _download_url(f"https://doi.org/{doi}", dest)
         if not pdf_path:
