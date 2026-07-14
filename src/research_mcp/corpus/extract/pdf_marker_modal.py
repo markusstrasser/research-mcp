@@ -6,11 +6,10 @@ wires it up as `corpus ingest --parser marker-modal`.
 
 Deploy once:
     modal secret create gemini-api-key GEMINI_API_KEY=$GEMINI_API_KEY
-    uv run modal deploy ~/Projects/agent-infra/scripts/corpus_marker_modal.py
+    uv run --with modal modal deploy ~/Projects/research-mcp/scripts/corpus_marker_modal.py
 
 Then from anywhere:
-    corpus ingest --pdf <path> --parser marker-modal
-    corpus ingest-batch --dir <path> --parser marker-modal --max-parallel 10
+    research-mcp's corpus_ingest tool with the marker-modal parser
 """
 
 from __future__ import annotations
