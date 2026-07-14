@@ -11,11 +11,11 @@ dependencies = [
     "google-genai>=2.8",
     "exa-py>=2.6",
     "duckdb>=1.5.3",
-    "corpus-core",
+    "platformdirs>=4.0",
+    "pypdf>=4.0",
+    "pymupdf4llm>=0.0.20",
+    "trafilatura>=2.0",
 ]
-
-[tool.uv.sources]
-corpus-core = { path = "../substrate/packages/corpus-core", editable = true }
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "respx>=0.22"]

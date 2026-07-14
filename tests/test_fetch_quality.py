@@ -12,7 +12,7 @@ import pytest
 import respx
 from fastmcp import Client
 
-from corpus_core.ingest import ingest_pdf
+from research_mcp.corpus.ingest import ingest_pdf
 
 from research_mcp.discovery import S2_BASE
 from research_mcp.papers import corpus_store

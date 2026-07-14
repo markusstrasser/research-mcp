@@ -21,13 +21,9 @@ from research_mcp.openalex import OpenAlex
 from research_mcp.europepmc import EuropePMC
 from research_mcp.pubmed import PubMed
 from research_mcp.papers import corpus_store, download_paper, download_url, extract_text
-from corpus_core import store as paper_store
-from corpus_core.annotate import (
-    AnnotationError,
-    AnnotationTooLargeError,
-    annotate as corpus_annotate,
-)
-from corpus_core.index import epistemic_surface
+from research_mcp.corpus.identity import parse_source_identifier
+from research_mcp.corpus.ingest import ingest_pdf, ingest_url
+from research_mcp.corpus.parse_health import parse_health_report
 from research_mcp.cag import ask_corpus, ask_corpus_rcs
 from research_mcp.rcs import prepare_evidence_async
 from research_mcp.extraction import extract_table_async, COLUMN_PRESETS
@@ -130,6 +126,7 @@ def create_mcp(
             "6b. pubmed_links — PMID → linked NCBI records (gene/compound/nucleotide/protein) via ELink. Batched.\n"
             "7. extract_table — Elicit-style structured extraction across papers\n"
             "8. list_corpus / get_paper — browse saved papers\n"
+            "8b. corpus_lookup / corpus_ingest / corpus_status — inspect or add canonical local source bytes\n"
             "9. export_for_selve — export for ./selve update to embed into unified index\n\n"
             "Web source archiving:\n"
             "- save_source — archive a web page (blog post, docs, news) with its content\n"
@@ -416,6 +413,103 @@ def create_mcp(
 
     # ── Corpus management ────────────────────────────────────────
 
+    @mcp.tool(annotations=_RO_LOCAL, tags={"corpus"})
+    def corpus_lookup(ctx: Context, identifier: str) -> dict:
+        """Look up canonical source bytes and parsed markdown by DOI, PMID, PMCID, or source id.
+
+        Use this before an upstream fetch. The result reports the exact local
+        paths and parse state without querying the retired annotation graph.
+        """
+        value = identifier.strip()
+        if value.startswith(("doi_", "pmid_", "pmcid_", "sha_")):
+            source_id = value
+        else:
+            source_id = parse_source_identifier(value).get("source_id")
+        if not source_id:
+            return {
+                "error": "unrecognized identifier",
+                "identifier": identifier,
+                "accepted": ["DOI", "PMID", "PMCID", "doi_*", "pmid_*", "pmcid_*", "sha_*"],
+            }
+
+        store = corpus_store()
+        if not store.exists(source_id):
+            return {"source_id": source_id, "present": False}
+        record = store.get(source_id)
+        parsed = record.parsed_markdown_path()
+        return {
+            "source_id": source_id,
+            "present": True,
+            "doi": record.metadata.get("doi"),
+            "pmid": record.metadata.get("pmid"),
+            "title": record.metadata.get("title"),
+            "source_type": record.metadata.get("source_type"),
+            "pdf_sha256": record.metadata.get("pdf_sha256"),
+            "content_hash": record.metadata.get("content_hash"),
+            "parsed_present": parsed is not None,
+            "paths": {
+                "directory": str(record.path),
+                "pdf": str(record.pdf_path) if record.pdf_path.exists() else None,
+                "parsed_markdown": str(parsed) if parsed else None,
+                "metadata": str(record.path / "metadata.json"),
+            },
+        }
+
+    @mcp.tool(annotations=_WRITE, tags={"corpus"})
+    def corpus_ingest(
+        ctx: Context,
+        pdf_path: str | None = None,
+        url: str | None = None,
+        doi: str | None = None,
+        pmid: str | None = None,
+        title: str | None = None,
+        source_type: str = "paper",
+        skip_parse: bool = False,
+    ) -> dict:
+        """Ingest one local PDF or URL into the canonical local source store.
+
+        Exactly one of ``pdf_path`` or ``url`` is required. Identity is stable
+        by DOI/PMID when supplied and otherwise by content hash.
+        """
+        if bool(pdf_path) == bool(url):
+            return {"error": "provide exactly one of pdf_path or url"}
+        try:
+            if pdf_path:
+                metadata = ingest_pdf(
+                    corpus_store(),
+                    Path(pdf_path),
+                    doi=doi,
+                    pmid=pmid,
+                    title=title,
+                    source_type=source_type,
+                    skip_parse=skip_parse,
+                )
+            else:
+                metadata = ingest_url(
+                    corpus_store(),
+                    url or "",
+                    doi=doi,
+                    pmid=pmid,
+                    title=title,
+                    source_type=source_type,
+                )
+        except (FileNotFoundError, ValueError, RuntimeError, OSError, httpx.HTTPError) as exc:
+            return {"error": str(exc), "error_type": type(exc).__name__}
+        source_id = metadata["paper_id"]
+        record = corpus_store().get(source_id)
+        return {
+            "source_id": source_id,
+            "pdf_sha256": metadata.get("pdf_sha256"),
+            "content_hash": metadata.get("content_hash"),
+            "directory": str(record.path),
+            "parsed_markdown": str(record.parsed_markdown_path()) if record.parsed_markdown_path() else None,
+        }
+
+    @mcp.tool(annotations=_RO_LOCAL, tags={"corpus"})
+    def corpus_status(ctx: Context) -> dict:
+        """Return reproducible source and parse-health counts for the local store."""
+        return parse_health_report(corpus_store())
+
     @mcp.tool(annotations=_WRITE, tags={"corpus"})
     def save_paper(ctx: Context, paper_id: str) -> dict:
         """Save a paper to the local corpus by its Semantic Scholar paper ID.
@@ -479,10 +573,6 @@ def create_mcp(
         db = ctx.lifespan_context["db"]
         s2 = ctx.lifespan_context["s2"]
 
-        # Phase 0 fetch_log dropped in Phase 7 of substrate-migration plan —
-        # corpus.annotations table now covers fetch provenance (scope='raw_fetch'
-        # written by corpus_core.annotate at the success path below).
-
         try:
             # Resolve DOI
             resolved_doi = doi
@@ -516,8 +606,6 @@ def create_mcp(
                 # primary key + doi field to the requested DOI regardless of
                 # what S2 says.
                 target_paper_id = doi.replace("/", "_")
-                # (existed-check / log_fetch hook dropped in Phase 7;
-                #  corpus annotation handles provenance now.)
                 try:
                     s2_paper = s2.get_paper(f"DOI:{doi}")
                 except Exception:
@@ -557,28 +645,6 @@ def create_mcp(
 
             pdf_path = corpus_store().paper_path(store_paper_id) / "paper.pdf"
 
-            # Phase 1 (substrate-migration plan): every fetch leaves a corpus
-            # annotation. corpus_core.annotate is the SOLE writer of
-            # annotations.jsonl across the codebase.
-            try:
-                pdf_sha = (
-                    paper_store.sha256_file(pdf_path) if pdf_path.exists() else None
-                )
-                corpus_annotate(
-                    store_paper_id,
-                    store=corpus_store(),
-                    repo="research-mcp",
-                    actor_type="service",
-                    actor_id="urn:agent:service:research-mcp@0.2.0",
-                    scope="raw_fetch",
-                    source_content_hash=pdf_sha,
-                    output_uri=f"corpus://{store_paper_id}/paper.pdf",
-                    output_hash=pdf_sha,
-                )
-            except (AnnotationError, AnnotationTooLargeError) as exc:
-                # Annotation failure must NOT break the fetch.
-                log.warning("corpus annotate failed for %s: %s", store_paper_id, exc)
-
             # Extract text — prefers parsed/paper.md, falls back to Gemini/PyMuPDF.
             full_text = extract_text(store_paper_id)
             if not full_text.strip():
@@ -612,7 +678,6 @@ def create_mcp(
                 "est_tokens": est_tokens,
                 "preview": full_text[:500] + "..." if chars > 500 else full_text,
             }
-            paper_meta = {}
             if target_paper_id:
                 paper_meta = db.get_paper(target_paper_id) or {}
                 if paper_meta.get("title"):
@@ -621,28 +686,8 @@ def create_mcp(
                 result["quality_status"] = "assessed"
                 result["quality"] = quality_card
 
-            # Deterministic epistemic read-loop on the fetch path — mirrors what
-            # corpus_lookup carries (active verdict attestations + active claim
-            # relations + linear support_balance + conflict). An agent fetching a
-            # paper (about to read/act on it) is SHOWN whether the source is under
-            # an active refutation, in-band, without separately calling
-            # corpus_lookup. Best-effort: any failure (no graph.duckdb, duckdb
-            # missing, surface raises) leaves the normal fetch result untouched.
-            try:
-                result["epistemic_status"] = epistemic_surface(
-                    store_paper_id,
-                    store=corpus_store(),
-                    retraction_status=paper_meta.get("retraction_status", "unknown"),
-                )
-            except Exception as exc:  # noqa: BLE001 — enrichment must never break fetch
-                log.warning(
-                    "epistemic enrichment failed for %s: %s", store_paper_id, exc
-                )
             return result
         finally:
-            # No log_fetch — fetch_log was dropped in Phase 7. The corpus
-            # annotation written above (scope='raw_fetch') is the canonical
-            # provenance record now.
             pass
 
     @mcp.tool(annotations=_RO_LOCAL, tags={"corpus"})

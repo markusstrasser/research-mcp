@@ -2,8 +2,8 @@
 
 The canonical corpus store at ~/Projects/corpus/ owns PDFs and parsed text.
 This module is a thin shim: it fetches bytes from the network, hands them to
-`corpus_core.store` for ingestion, and returns a `paper_id`. Downstream code
-resolves `paper_id` → on-disk path via `corpus_core.store.paper_path()`.
+the research-mcp corpus store for ingestion, and returns a `paper_id`.
+Downstream code resolves `paper_id` to an on-disk path through that store.
 
 Extraction pipeline (in order):
   1. Marker output: parsed/paper.md if ingested with parse
@@ -22,9 +22,9 @@ import json
 from pathlib import Path
 from typing import Optional
 
-from corpus_core import store as ps
-from corpus_core.ingest import ingest_pdf
-from corpus_core.store import CorpusStore
+from research_mcp.corpus import store as ps
+from research_mcp.corpus.ingest import ingest_pdf
+from research_mcp.corpus.store import CorpusStore
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 def corpus_store() -> CorpusStore:
     """Process-boundary corpus handle.
 
-    corpus_core uses explicit store injection (no module-level default root);
+    The corpus package uses explicit store injection (no module-level root);
     research-mcp resolves the root at its boundary. Root = CORPUS_ROOT env var,
     else the canonical ~/Projects/corpus. NOT cached — CORPUS_ROOT can change
     in-process (tests redirect it per-case); a cached handle would go stale and
@@ -220,7 +220,7 @@ def extract_text(paper_id: str) -> str:
     Resolution order (Phase 1.5 of substrate-migration plan):
       1. Any ``parsed.<parser_id>/page.md`` from a local extractor (mineru,
          pymupdf4llm, trafilatura) — first found wins.
-      2. corpus_core.extract.pdf_llm fallback (Gemini Flash-Lite).
+      2. research_mcp.corpus.extract.pdf_llm fallback (Gemini Flash-Lite).
       3. PyMuPDF raw text — last-resort offline.
     """
     rec = corpus_store().get(paper_id)  # raises PaperNotFoundError on miss
@@ -238,9 +238,9 @@ def extract_text(paper_id: str) -> str:
     if not pdf_path.exists():
         raise FileNotFoundError(f"No paper.pdf for {paper_id} at {pdf_path}")
 
-    # 2. Gemini fallback via corpus_core (sole owner of LLM extraction now)
+    # 2. Gemini fallback via the research-mcp corpus package.
     try:
-        from corpus_core.extract import pdf_llm
+        from research_mcp.corpus.extract import pdf_llm
 
         result = pdf_llm.extract(pdf_path)
         if len(result.parsed_markdown) >= 100:
