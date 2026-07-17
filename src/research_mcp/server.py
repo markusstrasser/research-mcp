@@ -1105,6 +1105,32 @@ def create_mcp(
     return mcp
 
 
+def _load_home_env() -> None:
+    """Backfill os.environ from ~/.env (`export KEY=value` lines).
+
+    MCP clients that spawn this server without an env block (codex's
+    config.toml, unlike Claude's .mcp.json) otherwise run keyless: every
+    codex verify_claim call 2026-07-03→17 failed with "Exa not configured".
+    Explicit environment always wins — values are setdefault only.
+    """
+    env_file = Path.home() / ".env"
+    try:
+        lines = env_file.read_text().splitlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if line.startswith("export "):
+            line = line[len("export "):]
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip().strip("'\"")
+        if key and value:
+            os.environ.setdefault(key, value)
+
+
 def main():
+    _load_home_env()
     mcp = create_mcp()
     mcp.run()
