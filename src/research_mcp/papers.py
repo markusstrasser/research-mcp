@@ -66,21 +66,38 @@ def _auto_parse_enabled() -> bool:
 _UNPAYWALL_EMAIL = os.environ.get("UNPAYWALL_EMAIL", "markus@synthoria.bio")
 
 
-def _unpaywall_pdf_url(doi: Optional[str]) -> Optional[str]:
-    """Best open-access PDF URL for a DOI via the Unpaywall API ($0, no key — just an email).
-    Covers OA papers (eLife, Frontiers, bioRxiv, PMC) that Sci-Hub does not serve."""
+def _unpaywall_pdf_urls(doi: Optional[str]) -> list[str]:
+    """Open-access PDF URLs for a DOI via the Unpaywall API ($0, no key — just an email).
+
+    Returns every distinct candidate, best_oa_location first. Scanning all of
+    ``oa_locations`` matters: Unpaywall routinely picks a repository *landing
+    page* as ``best_oa_location`` (``url_for_pdf`` null) while a sibling entry
+    carries a direct PDF. Reading only the best location silently reports
+    "no OA copy" for papers that have one.
+    """
     if not doi:
-        return None
+        return []
     try:
         url = f"https://api.unpaywall.org/v2/{urllib.parse.quote(doi)}?email={_UNPAYWALL_EMAIL}"
         req = urllib.request.Request(url, headers={"User-Agent": "research-mcp/0.2"})
         with urllib.request.urlopen(req, timeout=20) as r:
             data = json.loads(r.read().decode("utf-8", "replace"))
-        loc = data.get("best_oa_location") or {}
-        return loc.get("url_for_pdf") or None
     except Exception as e:
         logger.debug("unpaywall lookup failed for %s: %s", doi, e)
-        return None
+        return []
+
+    locations = [data.get("best_oa_location") or {}, *(data.get("oa_locations") or [])]
+    out: list[str] = []
+    for loc in locations:
+        for key in ("url_for_pdf", "url"):
+            candidate = (loc or {}).get(key)
+            # A landing-page `url` is worth trying only when it looks like a PDF;
+            # `_download_url` rejects HTML anyway, but skipping saves a fetch.
+            if key == "url" and candidate and not candidate.lower().endswith(".pdf"):
+                continue
+            if candidate and candidate not in out:
+                out.append(candidate)
+    return out
 
 
 def download_paper(doi: str) -> Optional[str]:
@@ -102,17 +119,20 @@ def download_paper(doi: str) -> Optional[str]:
 
         pdf_path: Optional[Path] = None
         arxiv_pdf = _arxiv_pdf_url(doi)
-        if arxiv_pdf:  # arXiv: go straight to the real PDF (Sci-Hub/doi.org can't serve it)
+        if (
+            arxiv_pdf
+        ):  # arXiv: go straight to the real PDF (Sci-Hub/doi.org can't serve it)
             pdf_path = _download_url(arxiv_pdf, dest)
         if not pdf_path:
             for base_url in SCIHUB_MIRRORS:
                 pdf_path = _try_scihub(doi, base_url, dest)
                 if pdf_path:
                     break
-        if not pdf_path:  # unpaywall: best OA PDF (eLife/Frontiers/bioRxiv/PMC that Sci-Hub lacks)
-            ua_url = _unpaywall_pdf_url(doi)
-            if ua_url:
+        if not pdf_path:  # unpaywall: OA PDFs (eLife/Frontiers/bioRxiv/PMC/institutional repos) Sci-Hub lacks
+            for ua_url in _unpaywall_pdf_urls(doi):
                 pdf_path = _download_url(ua_url, dest)
+                if pdf_path:
+                    break
         if not pdf_path:
             pdf_path = _download_url(f"https://doi.org/{doi}", dest)
         if not pdf_path:
