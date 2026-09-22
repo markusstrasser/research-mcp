@@ -32,9 +32,14 @@ def _generate_with_retry(client: genai.Client, model: str, contents: str, config
 # capable synthesis tier for focused analysis + the RCS answer path.
 # (Both previously defaulted to gemini-3-flash-preview, silently collapsing the
 # tiering — the "focused" answer used the cheap classification model. 3.5-flash
-# is the synthesis default per operator routing; 2026-06-01.)
-MODEL_BROAD = os.environ.get("CAG_MODEL_BROAD", "gemini-3-flash-preview")
-MODEL_FOCUSED = os.environ.get("CAG_MODEL_FOCUSED", "gemini-3.5-flash")
+# was the synthesis default per operator routing; 2026-06-01.)
+# 2026-09-22 model-pin sweep: the old pair (gemini-3-flash-preview / 3.5-flash)
+# both map to the SAME current id (gemini-3.8-flash) under the mapping table's
+# main flash bucket, which would silently re-collapse the tiering this exact
+# comment warns about. Moved BROAD onto the dedicated flash-lite mapping
+# instead — a real lite/full split, not an aging-snapshot proxy for one.
+MODEL_BROAD = os.environ.get("CAG_MODEL_BROAD", "gemini-3.5-flash-lite")
+MODEL_FOCUSED = os.environ.get("CAG_MODEL_FOCUSED", "gemini-3.8-flash")
 
 # ~4 chars per token on average for English text
 CHARS_PER_TOKEN = 4

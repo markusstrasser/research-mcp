@@ -14,7 +14,7 @@ from google.genai import types
 
 logger = logging.getLogger(__name__)
 
-SCORE_MODEL = "gemini-3-flash-preview"
+SCORE_MODEL = "gemini-3.8-flash"
 MAX_CONCURRENT = 5  # Gemini free tier safe
 
 

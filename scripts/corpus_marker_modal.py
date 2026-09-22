@@ -122,7 +122,7 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
         "llm_service": "marker.services.gemini.GoogleGeminiService",
         # Default Flash 3 (matches agent-infra canonical model ref). NEVER
         # default to 2.5 — operator policy.
-        "gemini_model_name": "gemini-3-flash-preview",
+        "gemini_model_name": "gemini-3.8-flash",
         "force_ocr": False,
         "format_lines": False,
         "redo_inline_math": False,

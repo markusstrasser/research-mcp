@@ -9,7 +9,7 @@ from google.genai import types
 
 logger = logging.getLogger(__name__)
 
-EXTRACT_MODEL = "gemini-3-flash-preview"
+EXTRACT_MODEL = "gemini-3.8-flash"
 MAX_CONCURRENT = 5
 MAX_TEXT_CHARS = 30_000  # Truncate full text to this if no RCS summaries
 

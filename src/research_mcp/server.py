@@ -774,7 +774,7 @@ def create_mcp(
         Args:
             question: Research question. Be specific for best results.
             paper_ids: Optional list of paper IDs to query. If None, uses all papers with text.
-            model: Override model (e.g. 'gemini-3-flash-preview').
+            model: Override model (e.g. 'gemini-3.8-flash').
             use_rcs: If True, score chunks for relevance before synthesis (slower but more focused).
         """
         db = ctx.lifespan_context["db"]
