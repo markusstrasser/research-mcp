@@ -11,6 +11,11 @@ from typing import Optional
 from . import ExtractResult
 from ._common import config_md5
 
+# pymupdf4llm 1.x runs Tesseract on embedded images by default and inlines the
+# text, which turns publisher logos into garbage lines. This is the native-text
+# lane; scanned PDFs go to marker or mineru.
+DEFAULT_CONFIG = {"use_ocr": False}
+
 
 def extract(
     pdf_path: Path,
@@ -20,11 +25,12 @@ def extract(
     import pymupdf4llm  # type: ignore
 
     pdf_path = Path(pdf_path)
-    md = pymupdf4llm.to_markdown(str(pdf_path), **(parser_config or {}))
+    cfg = {**DEFAULT_CONFIG, **(parser_config or {})}
+    md = pymupdf4llm.to_markdown(str(pdf_path), **cfg)
     version = getattr(pymupdf4llm, "__version__", "unknown")
     return ExtractResult(
-        parser_id=f"pymupdf4llm@{version}+cfg-{config_md5(parser_config)[:8]}",
+        parser_id=f"pymupdf4llm@{version}+cfg-{config_md5(cfg)[:8]}",
         parsed_markdown=md,
-        parser_config_md5=config_md5(parser_config),
+        parser_config_md5=config_md5(cfg),
         char_count=len(md),
     )
