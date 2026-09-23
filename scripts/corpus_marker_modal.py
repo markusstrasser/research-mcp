@@ -10,8 +10,10 @@ Defaults (operator 2026-07-21):
   - --use_llm with gemini-3.8-flash (thinking_budget=0)
   - L4 GPU (24 GB — T4 16 GB is tight for surya-ocr-2)
 
-Cost model (order-of-magnitude):
-  - L4 ≈ $0.80/hr → ~$0.01–0.03 per 41-page PDF cold (vLLM load dominates)
+Cost model (measured 2026-09-23, corpus-marker v4, 41-page PDF):
+  - L4 ≈ $0.80/hr. Cold (post-deploy or after scaledown, vLLM boot dominates):
+    419s wall ≈ $0.093/PDF. Warm (same container, vLLM already up): 84.5s
+    wall ≈ $0.019/PDF.
   - scaledown_window=180 keeps the vLLM server warm across batch ingests
   - min_containers=0 → idle cost = $0
 
