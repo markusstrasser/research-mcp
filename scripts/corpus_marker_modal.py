@@ -1,31 +1,36 @@
-"""Marker on Modal — GPU-accelerated PDF → markdown with Gemini LLM cleanup.
+"""Marker 2 on Modal — GPU PDF → markdown with Gemini LLM cleanup.
 
-The local Marker path (research_mcp/corpus/extract/pdf_marker.py) is CPU-only and slow
-on this Mac (surya MPS bugs #993/#967/#960, ~20× slowdown since v1.9.0). This
-Modal app runs Marker on a T4 GPU with surya weights pre-baked into the image.
+Marker 2 (surya-ocr≥0.22) serves its VLM through vLLM. The stock backend
+spawns `docker run vllm/vllm-openai…`, which Modal containers cannot do.
+Instead we start the OpenAI-compatible vLLM server as a sibling process in
+the same container and point Marker at it with SURYA_INFERENCE_URL.
 
-Cost model (verified pricing 2026):
-  - T4: $0.59/hr → ~$0.005-0.013 per 41-page PDF (cold) / ~$0.0025 (warm)
-  - Cold start: ~30s with pre-baked weights (vs ~3 min cold-downloading them)
-  - scaledown_window=120 → stays warm 2 min after last call, so batch ingests
-    hit warm pricing
-  - min_containers=0 (default) → idle cost = $0
+Defaults (operator 2026-07-21):
+  - marker-pdf ≥2.0, --mode balanced
+  - --use_llm with gemini-3.8-flash (thinking_budget=0)
+  - L4 GPU (24 GB — T4 16 GB is tight for surya-ocr-2)
+
+Cost model (order-of-magnitude):
+  - L4 ≈ $0.80/hr → ~$0.01–0.03 per 41-page PDF cold (vLLM load dominates)
+  - scaledown_window=180 keeps the vLLM server warm across batch ingests
+  - min_containers=0 → idle cost = $0
 
 Deploy:
   modal secret create gemini-api-key GEMINI_API_KEY=$GEMINI_API_KEY
   uv run --with modal modal deploy scripts/corpus_marker_modal.py
 
-Use through research-mcp's canonical corpus ingest path with parser marker-modal.
+Use through research-mcp / corpus-core ingest with parser marker-modal.
 """
 from __future__ import annotations
 
 import modal
 
 
-# ---------------------------------------------------------------------------
-# Image — pre-bake Marker + surya weights so cold starts skip the ~3 min DL.
-# ---------------------------------------------------------------------------
+_VLLM_PORT = 8000
+_SURYA_MODEL = "datalab-to/surya-ocr-2"
 
+# vllm+marker joint pip resolve blows past pip's depth limit on Modal's
+# builder. Use uv with pinned versions (same pins surya 0.22 documents).
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install(
@@ -36,8 +41,7 @@ image = (
         "libxrender1",
         "fonts-liberation",
         "ghostscript",
-        # weasyprint runtime libs — marker's HTML->PDF provider for OA papers
-        # served as HTML (eLife/PMC/Frontiers sometimes) instead of a PDF.
+        # weasyprint runtime — HTML-served OA papers (eLife/PMC/Frontiers)
         "libpango-1.0-0",
         "libpangocairo-1.0-0",
         "libgdk-pixbuf-2.0-0",
@@ -45,23 +49,32 @@ image = (
         "libffi-dev",
         "shared-mime-info",
     )
-    .pip_install(
-        "marker-pdf>=1.10.0",
-        "pypdf>=4.0",
-        "google-genai>=1.0",
-        "weasyprint",
+    .pip_install("uv")
+    # surya-ocr==0.22.1 pins opencv-python-headless==4.11.0.86; vllm==0.20.1
+    # wants >=4.13. Override to 4.13 — headless API is stable enough for both.
+    .run_commands(
+        "printf 'opencv-python-headless==4.13.0.90\\n' > /tmp/uv-overrides.txt && "
+        "uv pip install --system --compile-bytecode "
+        "--override /tmp/uv-overrides.txt "
+        "'marker-pdf==2.0.0' 'vllm==0.20.1' "
+        "'pypdf>=4.0' 'google-genai>=1.0' weasyprint huggingface_hub",
     )
     .env({
-        # CUDA on Modal — kill any leftover MPS-fallback heuristics.
-        "PYTORCH_ENABLE_MPS_FALLBACK": "0",
-        # HuggingFace cache lives in the image (read-only at runtime, that's fine)
+        "TORCH_DEVICE": "cuda",
         "HF_HOME": "/root/.cache/huggingface",
+        # Marker 2 attaches to our sibling vLLM; never try docker spawn.
+        "SURYA_INFERENCE_BACKEND": "vllm",
+        "SURYA_INFERENCE_URL": f"http://127.0.0.1:{_VLLM_PORT}/v1",
+        "SURYA_INFERENCE_KEEP_ALIVE": "1",
+        "VLLM_GPU_TYPE": "l4",
+        "VLLM_DTYPE": "bfloat16",
+        "VLLM_GPUS": "0",
     })
-    # Pre-download all Marker/surya model weights into the image so cold-start
-    # containers don't fetch them on every spawn. `create_model_dict()` is
-    # Marker's canonical "load everything" entrypoint.
+    # Pre-bake HF weights so cold containers skip the multi-GB download.
     .run_commands(
-        "python -c 'from marker.models import create_model_dict; create_model_dict()'",
+        f"python -c \"from huggingface_hub import snapshot_download; "
+        f"snapshot_download('{_SURYA_MODEL}'); "
+        f"snapshot_download('datalab-to/surya_layout2')\"",
     )
 )
 
@@ -72,27 +85,94 @@ app = modal.App(
 )
 
 
-# ---------------------------------------------------------------------------
-# Core function — single PDF → markdown + figure crops, all returned in-band.
-# ---------------------------------------------------------------------------
+def _ensure_vllm_server() -> None:
+    """Start OpenAI-compatible vLLM for surya-ocr-2 once per container."""
+    import os
+    import socket
+    import subprocess
+    import time
+    import urllib.error
+    import urllib.request
+
+    # Already up (warm container reuse).
+    try:
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{_VLLM_PORT}/health", timeout=2
+        ) as resp:
+            if resp.status == 200:
+                return
+    except (urllib.error.URLError, TimeoutError, OSError):
+        pass
+
+    # Port taken by a half-dead prior spawn — fail loud.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if s.connect_ex(("127.0.0.1", _VLLM_PORT)) == 0:
+            raise RuntimeError(
+                f"port {_VLLM_PORT} is open but /health failed — "
+                "refusing to start a second vLLM"
+            )
+
+    # Match surya's docker spawn knobs for L4 (24 GB baseline).
+    cmd = [
+        "python", "-m", "vllm.entrypoints.openai.api_server",
+        "--model", _SURYA_MODEL,
+        "--host", "127.0.0.1",
+        "--port", str(_VLLM_PORT),
+        "--dtype", "bfloat16",
+        "--max-model-len", "18000",
+        "--max-num-seqs", "32",
+        "--max-num-batched-tokens", "8192",
+        "--gpu-memory-utilization", "0.85",
+        "--enable-prefix-caching",
+        "--served-model-name", _SURYA_MODEL,
+        "--mm-processor-kwargs",
+        '{"min_pixels": 3136, "max_pixels": 6291456}',
+    ]
+    log_path = "/tmp/vllm-server.log"
+    log_f = open(log_path, "w")  # noqa: SIM115 — lives for container lifetime
+    proc = subprocess.Popen(
+        cmd, stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True
+    )
+
+    deadline = time.time() + 600
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            log_f.flush()
+            tail = open(log_path).read()[-2000:]
+            raise RuntimeError(f"vLLM exited early (code={proc.returncode}): {tail}")
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{_VLLM_PORT}/health", timeout=2
+            ) as resp:
+                if resp.status == 200:
+                    os.environ["SURYA_INFERENCE_URL"] = (
+                        f"http://127.0.0.1:{_VLLM_PORT}/v1"
+                    )
+                    os.environ["SURYA_INFERENCE_BACKEND"] = "vllm"
+                    return
+        except (urllib.error.URLError, TimeoutError, OSError):
+            time.sleep(2)
+
+    proc.kill()
+    raise RuntimeError(f"vLLM failed to become healthy within 600s; see {log_path}")
 
 
 @app.function(
-    gpu="T4",
-    timeout=900,
-    scaledown_window=120,
-    memory=8192,
-    cpu=2,
+    gpu="L4",
+    timeout=1200,
+    scaledown_window=180,
+    memory=16384,
+    cpu=4,
 )
 def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
-    """Run Marker on `pdf_bytes`, return a self-contained result dict.
+    """Run Marker 2 (balanced + Gemini cleanup) on `pdf_bytes`.
 
     Returns:
         {
           "ok": True,
-          "markdown": str,           # the stitched page.md content
-          "parsed_zip_b64": str,     # zipped parsed/ dir (all files, figures included)
-          "parser_id": str,          # marker@<v>+gemini-<m>+cfg-<md5>
+          "markdown": str,
+          "parsed_zip_b64": str,
+          "parser_id": str,          # marker-modal@<v>+balanced+gemini-…+cfg-<md5>
           "parser_config_md5": str,
           "page_count": int,
           "char_count": int,
@@ -100,7 +180,7 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
           "marker_version": str,
         }
     On failure:
-        {"ok": False, "error": str, "stage": "models"|"convert"|"stitch"}
+        {"ok": False, "error": str, "stage": "vllm"|"convert"|"stitch"}
     """
     import base64
     import hashlib
@@ -113,51 +193,46 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
     import zipfile
     from pathlib import Path
 
-    parser_config = parser_config or {}
-    input_index = parser_config.get("_batch_index")
+    parser_config = dict(parser_config or {})
+    input_index = parser_config.pop("_batch_index", None)
+    page_range = parser_config.pop("page_range", None)
+
+    try:
+        _ensure_vllm_server()
+    except Exception as exc:
+        return {"ok": False, "stage": "vllm", "error": str(exc)[-2000:],
+                "input_index": input_index}
 
     cfg = {
         "use_llm": True,
         "extract_images": True,
+        "mode": "balanced",
         "llm_service": "marker.services.gemini.GoogleGeminiService",
-        # Default Flash 3 (matches agent-infra canonical model ref). NEVER
-        # default to 2.5 — operator policy.
+        # Flash 3 — never default to 2.5 (operator policy).
         "gemini_model_name": "gemini-3.8-flash",
         "force_ocr": False,
-        "format_lines": False,
         "redo_inline_math": False,
-        # Gemini-3's default reasoning ("thoughts") tokens are ~70-85% of the
-        # gemini bill on text/reference papers (billed at the $3/1M output rate).
-        # budget 0 zeroes them — MEASURED no table-cell fidelity loss (byte-
-        # identical HTML) and ~quarters gemini cost to ~$0.001-0.003/paper on the
-        # common text-heavy case. Evidence: .scratch/marker-token-economics.md.
-        # (gemini-3-flash takes thinkingLevel as its native gradient, but marker
-        # 1.10.2 only plumbs thinking_budget, and budget=0 is honored — verified.)
-        # DECIDED not to add a thinkingLevel=LOW path: on a table-DENSE paper LOW
-        # was ~12% cheaper than budget:0 ($0.060 vs $0.068) at identical table-cell
-        # fidelity, BUT (a) that's an n=1, call-count-confounded sample worth a
-        # sub-cent/paper, (b) it only helps the table-dense minority, and (c) it
-        # needs a monkeypatch of marker's internal BaseGeminiService.__call__ —
-        # a brittle internal-API pin not worth the standing maintenance. budget:0
-        # is the right single default for both paper classes. Reconsider only if
-        # table-dense docs come to dominate the ingest mix.
+        # Zero thinking tokens — measured no table-cell fidelity loss on
+        # marker 1.10; keep for 2.x until re-measured. See prior
+        # .scratch/marker-token-economics.md.
         "thinking_budget": 0,
         **parser_config,
     }
-    # Marker reads GOOGLE_API_KEY from env; Modal secret provides GEMINI_API_KEY.
-    if not os.environ.get("GOOGLE_API_KEY"):
-        if os.environ.get("GEMINI_API_KEY"):
-            os.environ["GOOGLE_API_KEY"] = os.environ["GEMINI_API_KEY"]
 
+    if not os.environ.get("GOOGLE_API_KEY") and os.environ.get("GEMINI_API_KEY"):
+        os.environ["GOOGLE_API_KEY"] = os.environ["GEMINI_API_KEY"]
+
+    mode = cfg.pop("mode", "balanced") or "balanced"
     cfg_keys = {
         k: v for k, v in cfg.items()
         if k in {
             "use_llm", "extract_images", "llm_service", "gemini_model_name",
-            "force_ocr", "format_lines", "redo_inline_math", "thinking_budget",
+            "force_ocr", "redo_inline_math", "thinking_budget",
         }
     }
+    # Fold mode into the addressed config hash so balanced≠fast parses diverge.
     cfg_md5 = hashlib.md5(
-        json.dumps(cfg_keys, sort_keys=True).encode()
+        json.dumps({**cfg_keys, "mode": mode}, sort_keys=True).encode()
     ).hexdigest()
 
     with tempfile.TemporaryDirectory() as td:
@@ -176,39 +251,51 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
             str(pdf_path),
             "--output_dir", str(out_dir),
             "--output_format", "markdown",
+            "--mode", mode,
             "--config_json", str(cfg_path),
             "--disable_multiprocessing",
             "--disable_tqdm",
         ]
+        if cfg_keys.get("use_llm"):
+            cmd.append("--use_llm")
+        if page_range:
+            cmd += ["--page_range", str(page_range)]
+
         try:
-            subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=850)
+            subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=1100)
         except subprocess.CalledProcessError as exc:
             return {
                 "ok": False, "stage": "convert",
                 "error": (exc.stderr or exc.stdout or str(exc))[-2000:],
+                "input_index": input_index,
             }
         except subprocess.TimeoutExpired:
-            return {"ok": False, "stage": "convert", "error": "marker timeout (850s)"}
+            return {
+                "ok": False, "stage": "convert",
+                "error": "marker timeout (1100s)",
+                "input_index": input_index,
+            }
 
-        # Marker writes out_dir/<stem>/{<stem>.md, _meta.json, _page_*.jpeg, ...}
         inner = out_dir / pdf_path.stem
         if not inner.is_dir():
             inner = out_dir
         md_candidates = list(inner.glob("*.md"))
         if not md_candidates:
-            return {"ok": False, "stage": "stitch", "error": "marker produced no markdown"}
-        md_path = md_candidates[0]
-        md = md_path.read_text(encoding="utf-8", errors="replace")
+            return {
+                "ok": False, "stage": "stitch",
+                "error": "marker produced no markdown",
+                "input_index": input_index,
+            }
+        md = md_candidates[0].read_text(encoding="utf-8", errors="replace")
 
-        meta_path_candidates = list(inner.glob("*_meta.json"))
-        meta = {}
-        if meta_path_candidates:
+        meta: dict = {}
+        meta_cands = list(inner.glob("*_meta.json"))
+        if meta_cands:
             try:
-                meta = json.loads(meta_path_candidates[0].read_text())
+                meta = json.loads(meta_cands[0].read_text())
             except json.JSONDecodeError:
                 meta = {}
 
-        # Zip the whole inner/ dir for in-band return.
         zip_buf = io.BytesIO()
         image_count = 0
         with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -219,9 +306,6 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
                     if re.search(r"_page_.*\.(jpe?g|png)$", f.name, re.IGNORECASE):
                         image_count += 1
 
-    # Resolve marker version once. Marker exposes version via package
-    # metadata (PEP 396), not a `__version__` attribute — the latter
-    # returns "unknown" in the Modal container.
     try:
         from importlib.metadata import PackageNotFoundError, version
         try:
@@ -231,12 +315,10 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
     except ImportError:
         marker_version = "unknown"
 
-    # The Gemini model name already carries the `gemini-` prefix
-    # (e.g. `gemini-3-flash-preview`), so don't double-prefix in parser_id.
+    gemini = cfg.get("gemini_model_name", "unknown").replace(".", "_")
     parser_id = (
         f"marker-modal@{marker_version}"
-        f"+{cfg.get('gemini_model_name', 'unknown').replace('.', '_')}"
-        f"+cfg-{cfg_md5[:8]}"
+        f"+{mode}+{gemini}+cfg-{cfg_md5[:8]}"
     )
 
     return {
@@ -253,11 +335,6 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
         "marker_version": marker_version,
         "meta": meta,
     }
-
-
-# ---------------------------------------------------------------------------
-# Local entrypoint — quick smoke test from CLI: `modal run scripts/corpus_marker_modal.py`
-# ---------------------------------------------------------------------------
 
 
 @app.local_entrypoint()

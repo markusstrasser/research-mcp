@@ -5,11 +5,11 @@ and config-determined metadata. Outputs land in immutable
 `parsed.<parser_id>/` directories per the SCHEMA.md immutability rule —
 re-parses with different parser/config never mutate an existing dir.
 
-Tool picks (per research/prior-art-2026-05-11/01-pdf-html-extractors.md):
+Tool picks (Marker 2.0 upgrade 2026-07-21; prior-art May-2026 GPL/MPS notes superseded):
 
 | source_type        | default parser    | license       |
 |--------------------|-------------------|---------------|
-| paper, preprint    | marker-modal      | GPL-3.0 †     |
+| paper, preprint    | marker-modal      | Apache-2.0 †  |
 | database_release   | pymupdf4llm       | AGPL-3.0 *    |
 | regulatory_filing  | pymupdf4llm       | AGPL-3.0 *    |
 | tool_output        | pymupdf4llm       | AGPL-3.0 *    |
@@ -19,15 +19,13 @@ Tool picks (per research/prior-art-2026-05-11/01-pdf-html-extractors.md):
 
 * AGPL is OK for local-only personal use (per SCHEMA.md license invariant).
   Must NOT be deployed behind a public network endpoint.
-† marker is GPL-3.0 and runs on your own Modal account (T4 GPU). Default
-  for papers/preprints per ~/.claude/rules/marker-modal-default.md (local
-  marker is MPS-broken on this Mac; mineru lacks LLM table/equation/figure
-  fidelity). Needs network — pass `--parser mineru` for offline / local ingest.
+† Marker 2 code is Apache-2.0 (weights OpenRAIL-M). Default papers/preprints
+  path is Modal L4 + `--mode balanced` + Gemini 3 Flash cleanup. Needs network
+  — pass `--parser mineru` or `--parser marker` (local text-layer) offline.
 
 Opt-in parsers (NOT in DEFAULT_PARSER; pass via `--parser <name>`):
-  - `marker`             GPL-3.0; LLM-enhanced + figure crops. Mac MPS bugs
-                         (#993/#967/#960). Chunked-by-default workaround.
-                         Install: `uv tool install marker-pdf`.
+  - `marker`             Local Marker 2; default fast+disable_ocr (no VLM/LLM).
+                         Install: `uv tool install 'marker-pdf>=2.0.0'`.
   - `gemini-flash-lite`  Cloud LLM fallback for PDFs the local parsers fail.
   - `liteparse`          Apache-2.0; Rust, model-free. Flat text only (no
                          structure) — fast text-layer extraction + office docs,
@@ -79,8 +77,8 @@ def _registry() -> dict[str, Callable[..., ExtractResult]]:
         "mineru":            pdf_mineru.extract,
         "pymupdf4llm":       pdf_lightweight.extract,
         "trafilatura":       html_trafilatura.extract_from_bytes,
-        "marker":            pdf_marker.extract,         # opt-in; GPL-3.0, local CPU
-        "marker-modal":      pdf_marker_modal.extract,   # DEFAULT (paper/preprint); GPL-3.0, T4 GPU on Modal
+        "marker":            pdf_marker.extract,         # opt-in; local fast+no-OCR (no VLM)
+        "marker-modal":      pdf_marker_modal.extract,   # DEFAULT (paper/preprint); Marker 2 balanced on Modal L4
         "liteparse":         pdf_liteparse.extract,      # opt-in; Apache-2.0, Rust, flat text
         "gemini-flash-lite": pdf_llm.extract,
     }

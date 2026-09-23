@@ -711,8 +711,9 @@ def add_cli(subparsers: argparse._SubParsersAction) -> None:
         "--parser",
         default=None,
         help="marker-modal|mineru|pymupdf4llm|trafilatura|marker|gemini-flash-lite "
-        "(override default). Papers/preprints default to marker-modal; "
-        "'marker' is GPL-3.0 + Mac-MPS-buggy; opt-in only.",
+        "(override default). Papers/preprints default to marker-modal "
+        "(Marker 2 balanced + Gemini 3 Flash on Modal); "
+        "'marker' is local fast+no-OCR opt-in (no VLM/LLM).",
     )
     p.add_argument(
         "--revise",
