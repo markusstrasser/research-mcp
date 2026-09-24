@@ -48,6 +48,10 @@ MAX_INPUT_TOKENS = 1_000_000
 RESERVED_TOKENS = 70_000
 MAX_CORPUS_TOKENS = MAX_INPUT_TOKENS - RESERVED_TOKENS
 MAX_CORPUS_CHARS = MAX_CORPUS_TOKENS * CHARS_PER_TOKEN
+# Gemini 3.x counts thought tokens against max_output_tokens (the old 8192 cap was
+# shared with default "medium" thinking), so allow the model's full 65,536-token
+# output. Sampling parameters stay at their defaults, as Google advises for 3.x.
+MAX_OUTPUT_TOKENS = 65_536
 
 SYSTEM_PROMPT = """\
 You are a research assistant with access to the full text of scientific papers.
@@ -113,8 +117,7 @@ def ask_corpus(
         f"Papers:\n\n{corpus}\n\nQuestion: {question}",
         types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
-            temperature=0.2,
-            max_output_tokens=8192,
+            max_output_tokens=MAX_OUTPUT_TOKENS,
         ),
     )
 
@@ -179,8 +182,7 @@ def ask_corpus_rcs(
         f"Evidence (sorted by relevance):\n\n{corpus}\n\nQuestion: {question}",
         types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
-            temperature=0.2,
-            max_output_tokens=8192,
+            max_output_tokens=MAX_OUTPUT_TOKENS,
         ),
     )
 

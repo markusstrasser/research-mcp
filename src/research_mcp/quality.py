@@ -588,11 +588,13 @@ def extract_quality_features(text: str) -> dict:
     try:
         client = genai.Client()
         response = client.models.generate_content(
-            model="gemini-3.1-flash-lite-preview",
+            # gemini-3.1-flash-lite-preview shut down 2026-05-25 (Google deprecations
+            # page); 3.5-flash-lite is its successor. Thought tokens count against
+            # max_output_tokens on Gemini 3.x, so leave room past the JSON reply.
+            model="gemini-3.5-flash-lite",
             contents=prompt,
             config=types.GenerateContentConfig(
-                temperature=0.0,
-                max_output_tokens=256,
+                max_output_tokens=1024,
                 response_mime_type="application/json",
             ),
         )
