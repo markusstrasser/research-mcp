@@ -15,7 +15,18 @@ from google.genai import types
 logger = logging.getLogger(__name__)
 
 SCORE_MODEL = "gemini-3.8-flash"
+# Gemini 3.x counts thought tokens against max_output_tokens and returns empty or
+# truncated text when thinking reaches the cap (ai.google.dev/gemini-api/docs/thinking,
+# read 2026-09-25). 3.8-flash thinks at "medium" by default. The old 256-token cap
+# is the likely reason use_rcs returned "No relevant evidence" on answerable
+# questions (2026-08-24, 2026-09-16). Scoring is classification: think "low".
+SCORE_THINKING_LEVEL = "low"
+SCORE_MAX_OUTPUT_TOKENS = 2048
 MAX_CONCURRENT = 5  # Gemini free tier safe
+
+
+class ScoringError(RuntimeError):
+    """A chunk score came back empty or unparsable."""
 
 
 def chunk_text(text: str, max_chars: int = 3000, overlap: int = 300) -> list[str]:
@@ -72,22 +83,24 @@ async def _score_one(
         response = await client.aio.models.generate_content(
             model=SCORE_MODEL,
             contents=prompt,
+            # No temperature: Google advises leaving sampling parameters at their
+            # defaults on all Gemini 3.x models.
             config=types.GenerateContentConfig(
-                temperature=0.0,
-                max_output_tokens=256,
+                max_output_tokens=SCORE_MAX_OUTPUT_TOKENS,
                 response_mime_type="application/json",
+                thinking_config=types.ThinkingConfig(thinking_level=SCORE_THINKING_LEVEL),
             ),
         )
 
-    text = response.text or "{}"
+    # An empty or unparsable reply is a failed score, not relevance 0.
     try:
-        result = json.loads(text)
+        result = json.loads(response.text or "")
         return {
             "summary": result.get("summary", ""),
             "relevance": float(result.get("relevance", 0)),
         }
-    except (json.JSONDecodeError, ValueError):
-        return {"summary": chunk[:200], "relevance": 0.0}
+    except (json.JSONDecodeError, AttributeError, TypeError, ValueError) as e:
+        raise ScoringError(f"empty or unparsable score for {paper_title!r}") from e
 
 
 async def score_chunks(
@@ -125,14 +138,17 @@ async def prepare_evidence_async(
     query: str,
     papers: list[dict],
     min_score: float = 3.0,
-) -> list[dict]:
+) -> dict:
     """Chunk, score, and sort evidence from multiple papers.
 
-    Returns sorted list of evidence chunks with summaries and relevance scores.
+    Returns {"evidence": chunks with summaries and relevance scores, sorted by
+    relevance, "chunks_scored": int, "chunks_failed": int}. Failed chunks are
+    ones whose score call raised or came back empty or unparsable.
     """
     client = genai.Client()
     semaphore = asyncio.Semaphore(MAX_CONCURRENT)
     all_scored: list[dict] = []
+    chunks_failed = 0
 
     for paper in papers:
         text = paper.get("full_text", "")
@@ -147,9 +163,14 @@ async def prepare_evidence_async(
             client, query, chunks, paper_id, paper_title, semaphore,
         )
         all_scored.extend(scored)
+        chunks_failed += len(chunks) - len(scored)
 
     # Filter by min_score and sort by relevance (descending)
     filtered = [s for s in all_scored if s["relevance"] >= min_score]
     filtered.sort(key=lambda s: s["relevance"], reverse=True)
 
-    return filtered
+    return {
+        "evidence": filtered,
+        "chunks_scored": len(all_scored),
+        "chunks_failed": chunks_failed,
+    }

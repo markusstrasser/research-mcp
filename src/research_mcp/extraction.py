@@ -10,6 +10,10 @@ from google.genai import types
 logger = logging.getLogger(__name__)
 
 EXTRACT_MODEL = "gemini-3.8-flash"
+# Thought tokens count against max_output_tokens on Gemini 3.x (see rcs.py); think
+# "low" and leave room for the JSON row.
+EXTRACT_THINKING_LEVEL = "low"
+EXTRACT_MAX_OUTPUT_TOKENS = 4096
 MAX_CONCURRENT = 5
 MAX_TEXT_CHARS = 30_000  # Truncate full text to this if no RCS summaries
 
@@ -53,17 +57,18 @@ async def _extract_one(
             model=EXTRACT_MODEL,
             contents=prompt,
             config=types.GenerateContentConfig(
-                temperature=0.0,
-                max_output_tokens=1024,
+                max_output_tokens=EXTRACT_MAX_OUTPUT_TOKENS,
                 response_mime_type="application/json",
+                thinking_config=types.ThinkingConfig(thinking_level=EXTRACT_THINKING_LEVEL),
             ),
         )
 
-    raw = response.text or "{}"
+    # An empty reply is an extraction failure, not a row of missing fields.
+    raw = response.text or ""
     try:
         extracted = json.loads(raw)
     except json.JSONDecodeError:
-        extracted = {"error": "failed to parse extraction output"}
+        extracted = {"error": "empty or unparsable extraction output"}
 
     return {"paper_id": paper_id, "title": title, **extracted}
 

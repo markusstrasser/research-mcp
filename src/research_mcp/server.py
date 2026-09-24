@@ -143,6 +143,7 @@ def create_mcp(
             "- deep_research — autonomous multi-step web research (~$2-5/query, 2-10 min)\n"
             "- get_deep_research_status — check/retrieve results of a prior deep_research call\n\n"
             "--- Operational gotchas ---\n"
+            "- prepare_evidence, ask_papers, extract_table and deep_research call Gemini and need GEMINI_API_KEY in this server's environment. Under the 2026-07-14 critique-only policy ~/.env holds only GEMINI_API_KEY_CRITIQUE_ONLY, so they fail with \"No API key was provided\"; read full text with get_paper/read_paper instead.\n"
             "- S2 effective rate limit is ~1 req/5sec. Surveillance scripts need 4-5s delays.\n"
             "- S2 hits 403 intermittently. Switch to backend:\"openalex\" (general) or backend:\"europepmc\" (biomedical, returns full abstracts) for the rest of the session.\n"
             "- S2 misses landmark papers by keyword. Use backend:\"openalex\" for known-item retrieval.\n"
@@ -783,10 +784,22 @@ def create_mcp(
             return {"error": "No papers with full text. Use fetch_paper to download PDFs first."}
 
         if use_rcs:
-            evidence = await prepare_evidence_async(question, papers)
-            if not evidence:
+            prepared = await prepare_evidence_async(question, papers)
+            if not prepared["evidence"]:
+                if prepared["chunks_failed"]:
+                    return {"error": (
+                        f"RCS scoring failed on {prepared['chunks_failed']} of "
+                        f"{prepared['chunks_failed'] + prepared['chunks_scored']} chunks "
+                        "(empty or unparsable model output) and no scored chunk reached "
+                        "the threshold. Treat this as a tool failure, not a negative: "
+                        "retry without use_rcs.")}
                 return {"error": "No relevant evidence found after RCS scoring."}
-            return ask_corpus_rcs(question, evidence, model=model)
+            result = ask_corpus_rcs(question, prepared["evidence"], model=model)
+            if prepared["chunks_failed"]:
+                # Partial scoring failure: the answer rests on the chunks that scored.
+                result["rcs_chunks_failed"] = prepared["chunks_failed"]
+                result["rcs_chunks_scored"] = prepared["chunks_scored"]
+            return result
 
         return ask_corpus(question, papers, model=model)
 
@@ -812,12 +825,13 @@ def create_mcp(
         papers = db.get_papers_with_text(paper_ids)
         if not papers:
             return {"error": "No papers with full text. Use fetch_paper first."}
-        evidence = await prepare_evidence_async(query, papers, min_score=min_score)
+        prepared = await prepare_evidence_async(query, papers, min_score=min_score)
         return {
             "query": query,
             "papers_processed": len(papers),
-            "evidence_chunks": len(evidence),
-            "evidence": evidence,
+            "evidence_chunks": len(prepared["evidence"]),
+            "chunks_failed": prepared["chunks_failed"],
+            "evidence": prepared["evidence"],
         }
 
     @mcp.tool(annotations=_RO_LOCAL, tags={"synthesis"})
