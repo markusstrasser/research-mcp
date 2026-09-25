@@ -8,9 +8,13 @@ from google import genai
 
 logger = logging.getLogger(__name__)
 
-AGENT = "deep-research-pro-preview-12-2025"
+# Current agents per ai.google.dev/gemini-api/docs/deep-research (read 2026-09-25):
+# standard ~$1-3 a task, Max ~$3-7; the 12-2025 pro preview is the old generation.
+AGENT = "deep-research-preview-04-2026"
+AGENT_MAX = "deep-research-max-preview-04-2026"
 POLL_INTERVAL = 10  # seconds between status checks
-DEFAULT_TIMEOUT = 600  # 10 minutes
+# Research runs up to 60 minutes and "most tasks should complete within 20".
+DEFAULT_TIMEOUT = 1200
 
 
 def _extract_from_steps(steps) -> tuple[list[str], list[dict], list[str]]:
@@ -62,13 +66,16 @@ async def run_deep_research(
     *,
     timeout: int = DEFAULT_TIMEOUT,
     thinking_summaries: bool = True,
+    use_max: bool = False,
 ) -> dict:
     """Run autonomous deep research and poll until completion.
 
     Args:
         query: Research question or topic.
-        timeout: Max seconds to wait (default 600). Deep Research can take up to 60min.
+        timeout: Max seconds to wait (default 1200). Deep Research can take up to 60min;
+            on timeout the job keeps running and its interaction_id is returned.
         thinking_summaries: Include thinking summaries in output.
+        use_max: Use the Max agent (more searches, ~$3-7 instead of ~$1-3).
 
     Returns:
         dict with report text, citations, status, and timing.
@@ -78,7 +85,7 @@ async def run_deep_research(
 
     # Build config
     kwargs: dict = {
-        "agent": AGENT,
+        "agent": AGENT_MAX if use_max else AGENT,
         "input": query,
         "background": True,
         "store": True,
@@ -96,16 +103,14 @@ async def run_deep_research(
     while interaction.status not in terminal:
         elapsed = time.monotonic() - t0
         if elapsed > timeout:
-            # Try to cancel
-            try:
-                await client.aio.interactions.cancel(interaction_id)
-            except Exception:
-                pass
+            # Leave the job running: it is already paid for, and cancelling made
+            # get_deep_research_status useless on exactly the long jobs it exists for.
             return {
-                "status": "timeout",
+                "status": "running",
                 "interaction_id": interaction_id,
                 "elapsed_seconds": round(elapsed),
-                "error": f"Timed out after {timeout}s. Use get_deep_research to check later.",
+                "note": (f"Still running after {timeout}s. Call get_deep_research_status "
+                         "with this interaction_id to collect the report."),
             }
         await asyncio.sleep(POLL_INTERVAL)
         interaction = await client.aio.interactions.get(interaction_id)

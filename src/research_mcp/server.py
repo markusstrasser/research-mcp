@@ -140,7 +140,7 @@ def create_mcp(
             "Interaction evidence:\n"
             "- interaction_evidence — search for published evidence of compound-compound interactions (S2)\n\n"
             "Deep research:\n"
-            "- deep_research — autonomous multi-step web research (~$2-5/query, 2-10 min)\n"
+            "- deep_research — autonomous multi-step web research (~$1-3/task, ~$3-7 with use_max; most finish within 20 min)\n"
             "- get_deep_research_status — check/retrieve results of a prior deep_research call\n\n"
             "--- Operational gotchas ---\n"
             "- prepare_evidence, ask_papers and extract_table call Claude through `llmx chat --subscription` (no API key; slower than an API: expect minutes for many papers). llmx exit 6 means the plan limit is exhausted; do not retry. deep_research still calls Gemini and needs GEMINI_API_KEY, which the 2026-07-14 critique-only policy leaves out of ~/.env.\n"
@@ -1082,13 +1082,15 @@ def create_mcp(
     async def deep_research(
         ctx: Context,
         query: str,
-        timeout: int = 600,
+        timeout: int = 1200,
+        use_max: bool = False,
     ) -> dict:
         """Autonomous multi-step web research via Gemini Deep Research agent.
 
         Launches an async research job that conducts ~80-160 web searches,
         reads sources, and produces a synthesis report with citations.
-        Typically completes in 2-10 minutes. Cost: ~$2-5 per query.
+        Most jobs complete within 20 minutes (limit 60). Cost: ~$1-3 per task,
+        ~$3-7 with use_max. Needs GEMINI_API_KEY.
 
         Use for: comprehensive literature surveys, multi-source investigations,
         questions requiring synthesis across many web sources.
@@ -1098,9 +1100,11 @@ def create_mcp(
 
         Args:
             query: Research question or topic. Be specific for best results.
-            timeout: Max seconds to wait (default 600). Increase for complex topics.
+            timeout: Max seconds to wait (default 1200). On timeout the job keeps
+                running; collect it with get_deep_research_status.
+            use_max: Use the Deep Research Max agent for exhaustive surveys.
         """
-        return await _run_deep_research(query, timeout=timeout)
+        return await _run_deep_research(query, timeout=timeout, use_max=use_max)
 
     @mcp.tool(annotations=_RO, tags={"deep-research"})
     async def get_deep_research_status(
@@ -1109,7 +1113,7 @@ def create_mcp(
     ) -> dict:
         """Check status or retrieve results of a previously started deep research.
 
-        Use after deep_research returns a timeout to check if the job completed.
+        Use after deep_research returns status "running" to collect the report.
 
         Args:
             interaction_id: The interaction ID from a prior deep_research call.
