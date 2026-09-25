@@ -23,6 +23,10 @@ _DEFAULT_PROMPT = (
     "headings, lists, tables (as GFM), and inline math (as LaTeX between "
     "$ delimiters). Drop running headers/footers. Do not summarize."
 )
+# Gemini 3.x: Google advises leaving temperature at its default (low values can
+# loop or degrade output), and transcription needs little reasoning. Thought
+# tokens count against the output cap, so "low" also leaves room for the text.
+_DEFAULT_THINKING_LEVEL = "low"
 
 
 def extract(
@@ -35,11 +39,13 @@ def extract(
     parser_config supports:
         model:  Gemini model id (default: gemini-3.8-flash)
         prompt: extraction prompt (default: see _DEFAULT_PROMPT)
+        thinking_level: Gemini thinking level (default: low)
     """
     pdf_path = Path(pdf_path).resolve()
     cfg = parser_config or {}
     model = cfg.get("model", _DEFAULT_MODEL)
     prompt = cfg.get("prompt", _DEFAULT_PROMPT)
+    thinking_level = cfg.get("thinking_level", _DEFAULT_THINKING_LEVEL)
 
     # Local import — google-genai is a heavy dep; only loaded on fallback path.
     from google import genai  # type: ignore
@@ -58,11 +64,15 @@ def extract(
     response = client.models.generate_content(
         model=model,
         contents=[prompt, upload],
-        config=types.GenerateContentConfig(temperature=0.0),
+        config=types.GenerateContentConfig(
+            thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+        ),
     )
     md = response.text or ""
 
-    full_cfg = {"model": model, **cfg}
+    # The generation settings are part of the parser identity: output from the old
+    # temperature-0 config must not share a parser_id with this one.
+    full_cfg = {"model": model, "thinking_level": thinking_level, **cfg}
     cfg_md5 = config_md5(full_cfg)
     return ExtractResult(
         parser_id=f"{model}+cfg-{cfg_md5[:8]}",
