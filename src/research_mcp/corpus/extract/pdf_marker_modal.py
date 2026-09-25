@@ -16,11 +16,14 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
 import zipfile
 from pathlib import Path
 from typing import Optional
 
 from . import ExtractResult
+
+logger = logging.getLogger(__name__)
 
 
 _APP_NAME = "corpus-marker"
@@ -79,6 +82,13 @@ def extract(
             f"{result.get('error', 'unknown error')}"
         )
 
+    if result.get("llm_errors"):
+        # The parse succeeded but some blocks lost their Gemini cleanup.
+        logger.warning(
+            "[DEGRADED] marker-modal: %d failed LLM calls on %s; sample: %s",
+            result["llm_errors"], pdf_path.name, result.get("llm_error_sample"),
+        )
+
     # Unzip the parsed dir into a staging directory; _write_parsed will copy
     # images out of it.
     staging = Path(tempfile.mkdtemp(prefix="corpus-marker-modal-"))
@@ -108,6 +118,7 @@ def extract(
             "marker_version": result.get("marker_version"),
             "image_count": result.get("image_count"),
             "remote": "modal",
+            "llm_errors": result.get("llm_errors"),
         },
     )
 

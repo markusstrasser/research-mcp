@@ -216,7 +216,11 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
         "redo_inline_math": False,
         # Zero thinking tokens — measured no table-cell fidelity loss on
         # marker 1.10; keep for 2.x until re-measured. See prior
-        # .scratch/marker-token-economics.md.
+        # .scratch/marker-token-economics.md. Marker 2.0.0's GoogleGeminiService
+        # exposes only thinking_budget (no thinking_level); Gemini 3 still
+        # accepts it for backward compatibility (ai.google.dev/gemini-api/docs/
+        # gemini-3, read 2026-09-25). Marker swallows API errors and falls back
+        # to the non-LLM parse, so llm_errors below is the only signal.
         "thinking_budget": 0,
         **parser_config,
     }
@@ -264,7 +268,7 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
             cmd += ["--page_range", str(page_range)]
 
         try:
-            subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=1100)
+            proc = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=1100)
         except subprocess.CalledProcessError as exc:
             return {
                 "ok": False, "stage": "convert",
@@ -289,6 +293,13 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
                 "input_index": input_index,
             }
         md = md_candidates[0].read_text(encoding="utf-8", errors="replace")
+
+        # Marker logs failed LLM calls (APIError, final JSONDecodeError, other
+        # exceptions) and returns {} for that block, keeping the non-LLM text.
+        llm_error_lines = [
+            line for line in (proc.stderr or "").splitlines()
+            if re.search(r"APIError|JSONDecodeError: .*Giving up|\bException: ", line)
+        ]
 
         meta: dict = {}
         meta_cands = list(inner.glob("*_meta.json"))
@@ -336,6 +347,8 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
         "image_count": image_count,
         "marker_version": marker_version,
         "meta": meta,
+        "llm_errors": len(llm_error_lines),
+        "llm_error_sample": llm_error_lines[:3],
     }
 
 
@@ -361,4 +374,5 @@ def smoke(pdf: str | None = None):
     print(f"  page_count:   {result['page_count']}")
     print(f"  char_count:   {result['char_count']}")
     print(f"  image_count:  {result['image_count']}")
+    print(f"  llm_errors:   {result['llm_errors']} {result['llm_error_sample']}")
     print(f"  markdown[:200]: {result['markdown'][:200]!r}")
