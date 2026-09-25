@@ -1,21 +1,17 @@
 """Structured extraction tables — Elicit-style column-based extraction across papers."""
 
 import asyncio
-import json
 import logging
 
-from google import genai
-from google.genai import types
+from research_mcp import llm
 
 logger = logging.getLogger(__name__)
 
-EXTRACT_MODEL = "gemini-3.8-flash"
-# Thought tokens count against max_output_tokens on Gemini 3.x (see rcs.py); think
-# "low" and leave room for the JSON row.
-EXTRACT_THINKING_LEVEL = "low"
-EXTRACT_MAX_OUTPUT_TOKENS = 4096
-MAX_CONCURRENT = 5
-MAX_TEXT_CHARS = 30_000  # Truncate full text to this if no RCS summaries
+MAX_CONCURRENT = 4
+EXTRACT_TIMEOUT = 900
+# Fields such as effect sizes sit in results tables past the first 30k characters;
+# 150k characters (~37k tokens) covers a typical paper's full text.
+MAX_TEXT_CHARS = 150_000
 
 COLUMN_PRESETS = {
     "clinical": [
@@ -29,7 +25,6 @@ COLUMN_PRESETS = {
 
 
 async def _extract_one(
-    client: genai.Client,
     paper: dict,
     columns: list[dict],
     semaphore: asyncio.Semaphore,
@@ -38,39 +33,38 @@ async def _extract_one(
     paper_id = paper.get("paper_id", "unknown")
     title = paper.get("title", "Untitled")
 
-    text = (paper.get("full_text") or "")[:MAX_TEXT_CHARS]
+    full = paper.get("full_text") or ""
+    text = full[:MAX_TEXT_CHARS]
     if not text.strip():
         return {"paper_id": paper_id, "title": title, "error": "no text available"}
 
     col_spec = "\n".join(f'- "{c["name"]}": {c["prompt"]}' for c in columns)
-
     prompt = (
-        f"Extract the following fields from this paper.\n\n"
+        f"Extract the following fields from the paper in the attached file.\n\n"
         f"Paper: {title}\n\n"
-        f"Text:\n{text}\n\n"
         f"Fields to extract:\n{col_spec}\n\n"
-        f'Return JSON with these fields. Use "N/A" if not found. Be precise — quote numbers exactly.'
+        f'Return one JSON object with these fields. Use "N/A" if not found. '
+        f"Be precise — quote numbers exactly."
     )
 
     async with semaphore:
-        response = await client.aio.models.generate_content(
-            model=EXTRACT_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                max_output_tokens=EXTRACT_MAX_OUTPUT_TOKENS,
-                response_mime_type="application/json",
-                thinking_config=types.ThinkingConfig(thinking_level=EXTRACT_THINKING_LEVEL),
-            ),
+        reply = await llm.complete_async(
+            prompt, system="Reply with JSON only.", context=text,
+            effort=llm.EFFORT_CLASSIFY, timeout=EXTRACT_TIMEOUT,
         )
 
-    # An empty reply is an extraction failure, not a row of missing fields.
-    raw = response.text or ""
+    # An empty or unparsable reply is an extraction failure, not a row of missing fields.
     try:
-        extracted = json.loads(raw)
-    except json.JSONDecodeError:
+        extracted = llm.parse_json(reply)
+    except ValueError:
+        extracted = None
+    if not isinstance(extracted, dict):
         extracted = {"error": "empty or unparsable extraction output"}
 
-    return {"paper_id": paper_id, "title": title, **extracted}
+    row = {"paper_id": paper_id, "title": title, **extracted}
+    if len(full) > MAX_TEXT_CHARS:
+        row["text_truncated_at"] = MAX_TEXT_CHARS
+    return row
 
 
 async def extract_table_async(
@@ -78,20 +72,18 @@ async def extract_table_async(
     columns: list[dict],
 ) -> list[dict]:
     """Extract structured columns from multiple papers concurrently."""
-    client = genai.Client()
     semaphore = asyncio.Semaphore(MAX_CONCURRENT)
-
-    tasks = [
-        _extract_one(client, paper, columns, semaphore)
-        for paper in papers
-    ]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    results = await asyncio.gather(
+        *(_extract_one(paper, columns, semaphore) for paper in papers),
+        return_exceptions=True,
+    )
 
     rows = []
-    for r in results:
+    for paper, r in zip(papers, results):
         if isinstance(r, Exception):
+            # A failed call is a row with an error, never a silently missing paper.
             logger.warning("Extraction failed: %s", r)
-            continue
+            r = {"paper_id": paper.get("paper_id", "unknown"),
+                 "title": paper.get("title", "Untitled"), "error": str(r)}
         rows.append(r)
-
     return rows

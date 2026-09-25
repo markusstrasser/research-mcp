@@ -121,7 +121,7 @@ def create_mcp(
             "2. save_paper — save a discovered paper to local corpus\n"
             "3. fetch_paper — download PDF and extract full text (Sci-Hub + OA)\n"
             "4. prepare_evidence — score paper chunks for relevance (RCS). Use before ask_papers for better synthesis.\n"
-            "5. ask_papers — ask questions against full-text papers (Gemini 1M context). Set use_rcs=True for scored evidence.\n"
+            "5. ask_papers — ask questions against full-text papers (Claude via the llmx subscription, ~160k-token corpus budget; papers_omitted counts what did not fit). Set use_rcs=True for scored evidence.\n"
             "6. traverse_citations — discover related papers via S2 citation graph (one hop). Falls back to EuropePMC for biomedical seeds when S2 is rate-limited.\n"
             "6b. pubmed_links — PMID → linked NCBI records (gene/compound/nucleotide/protein) via ELink. Batched.\n"
             "7. extract_table — Elicit-style structured extraction across papers\n"
@@ -143,7 +143,7 @@ def create_mcp(
             "- deep_research — autonomous multi-step web research (~$2-5/query, 2-10 min)\n"
             "- get_deep_research_status — check/retrieve results of a prior deep_research call\n\n"
             "--- Operational gotchas ---\n"
-            "- prepare_evidence, ask_papers, extract_table and deep_research call Gemini and need GEMINI_API_KEY in this server's environment. Under the 2026-07-14 critique-only policy ~/.env holds only GEMINI_API_KEY_CRITIQUE_ONLY, so they fail with \"No API key was provided\"; read full text with get_paper/read_paper instead.\n"
+            "- prepare_evidence, ask_papers and extract_table call Claude through `llmx chat --subscription` (no API key; slower than an API: expect minutes for many papers). llmx exit 6 means the plan limit is exhausted; do not retry. deep_research still calls Gemini and needs GEMINI_API_KEY, which the 2026-07-14 critique-only policy leaves out of ~/.env.\n"
             "- S2 effective rate limit is ~1 req/5sec. Surveillance scripts need 4-5s delays.\n"
             "- S2 hits 403 intermittently. Switch to backend:\"openalex\" (general) or backend:\"europepmc\" (biomedical, returns full abstracts) for the rest of the session.\n"
             "- S2 misses landmark papers by keyword. Use backend:\"openalex\" for known-item retrieval.\n"
@@ -765,7 +765,7 @@ def create_mcp(
         model: str | None = None,
         use_rcs: bool = False,
     ) -> dict:
-        """Ask a question against full-text papers using Gemini's 1M context.
+        """Ask a question against full-text papers using Claude (llmx subscription).
 
         Two modes:
         - Default (use_rcs=False): stuffs full paper texts into context (CAG).
@@ -775,7 +775,7 @@ def create_mcp(
         Args:
             question: Research question. Be specific for best results.
             paper_ids: Optional list of paper IDs to query. If None, uses all papers with text.
-            model: Override model (e.g. 'gemini-3.8-flash').
+            model: Override the Claude model (e.g. 'claude-fable-5-1').
             use_rcs: If True, score chunks for relevance before synthesis (slower but more focused).
         """
         db = ctx.lifespan_context["db"]
@@ -812,7 +812,7 @@ def create_mcp(
     ) -> dict:
         """Score paper text chunks for relevance to a research question (RCS).
 
-        Chunks each paper's full text, scores via Gemini Flash, returns sorted
+        Chunks each paper's full text, scores the chunks with Claude, returns sorted
         summaries with relevance scores. PaperQA2 ablation showed removing this
         step drops accuracy (p<0.001). Use before ask_papers for better synthesis.
 
@@ -843,7 +843,7 @@ def create_mcp(
     ) -> dict:
         """Extract structured data from papers (Elicit-style comparison table).
 
-        Extracts specified columns from each paper in parallel via Gemini Flash.
+        Extracts specified columns from each paper in parallel via Claude.
         Returns a table where each row is a paper and columns are the requested fields.
 
         Args:

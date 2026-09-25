@@ -1,32 +1,27 @@
 """RCS (Relevance-scoring, Chunking, Summarization) for evidence preparation.
 
 PaperQA2 ablation: removing score+summarize step drops accuracy (p<0.001).
-Chunks paper text, scores each chunk against a query via Gemini Flash,
-returns sorted summaries with relevance scores.
+Chunks paper text, scores the chunks against a query with Claude (llmx
+subscription, several chunks per call), returns sorted summaries with relevance
+scores.
 """
 
 import asyncio
-import json
 import logging
 
-from google import genai
-from google.genai import types
+from research_mcp import llm
 
 logger = logging.getLogger(__name__)
 
-SCORE_MODEL = "gemini-3.8-flash"
-# Gemini 3.x counts thought tokens against max_output_tokens and returns empty or
-# truncated text when thinking reaches the cap (ai.google.dev/gemini-api/docs/thinking,
-# read 2026-09-25). 3.8-flash thinks at "medium" by default. The old 256-token cap
-# is the likely reason use_rcs returned "No relevant evidence" on answerable
-# questions (2026-08-24, 2026-09-16). Scoring is classification: think "low".
-SCORE_THINKING_LEVEL = "low"
-SCORE_MAX_OUTPUT_TOKENS = 2048
-MAX_CONCURRENT = 5  # Gemini free tier safe
+# One subscription call scores a batch of chunks; each call costs seconds of
+# CLI start-up, so per-chunk calls would dominate the wall time.
+CHUNKS_PER_CALL = 8
+MAX_CONCURRENT = 4
+SCORE_TIMEOUT = 600
 
 
 class ScoringError(RuntimeError):
-    """A chunk score came back empty or unparsable."""
+    """A chunk score came back missing or unparsable."""
 
 
 def chunk_text(text: str, max_chars: int = 3000, overlap: int = 300) -> list[str]:
@@ -62,75 +57,84 @@ def chunk_text(text: str, max_chars: int = 3000, overlap: int = 300) -> list[str
     return chunks
 
 
-async def _score_one(
-    client: genai.Client,
+async def _score_batch(
     query: str,
-    chunk: str,
+    batch: list[tuple[int, str]],
     paper_title: str,
     semaphore: asyncio.Semaphore,
-) -> dict:
-    """Score a single chunk for relevance to the query."""
+) -> dict[int, dict]:
+    """Score a batch of (index, chunk) pairs; returns {index: {summary, relevance}}.
+
+    Indices the reply omits or garbles are absent from the result: a missing
+    score is a failure, never relevance 0.
+    """
+    excerpts = "\n\n".join(f"<excerpt i={i}>\n{chunk}\n</excerpt>" for i, chunk in batch)
     prompt = (
-        f"Rate how relevant this text excerpt is to the research question.\n\n"
+        "Rate how relevant each excerpt is to the research question.\n\n"
         f"Question: {query}\n\n"
         f"Paper: {paper_title}\n\n"
-        f"Excerpt:\n{chunk}\n\n"
-        f'Respond with JSON only: {{"summary": "2-3 sentence summary of key content", "relevance": N}}\n'
-        f"where relevance is 0 (irrelevant) to 10 (directly answers the question)."
+        f"{excerpts}\n\n"
+        "Respond with a JSON array only, one object per excerpt: "
+        '[{"i": <excerpt i>, "summary": "2-3 sentence summary of key content", '
+        '"relevance": N}] where relevance is 0 (irrelevant) to 10 (directly answers '
+        "the question). Keep numbers exactly as the excerpt gives them."
     )
-
     async with semaphore:
-        response = await client.aio.models.generate_content(
-            model=SCORE_MODEL,
-            contents=prompt,
-            # No temperature: Google advises leaving sampling parameters at their
-            # defaults on all Gemini 3.x models.
-            config=types.GenerateContentConfig(
-                max_output_tokens=SCORE_MAX_OUTPUT_TOKENS,
-                response_mime_type="application/json",
-                thinking_config=types.ThinkingConfig(thinking_level=SCORE_THINKING_LEVEL),
-            ),
+        reply = await llm.complete_async(
+            prompt, system="Reply with JSON only.",
+            effort=llm.EFFORT_CLASSIFY, timeout=SCORE_TIMEOUT,
         )
-
-    # An empty or unparsable reply is a failed score, not relevance 0.
     try:
-        result = json.loads(response.text or "")
-        return {
-            "summary": result.get("summary", ""),
-            "relevance": float(result.get("relevance", 0)),
-        }
-    except (json.JSONDecodeError, AttributeError, TypeError, ValueError) as e:
-        raise ScoringError(f"empty or unparsable score for {paper_title!r}") from e
+        items = llm.parse_json(reply)
+    except ValueError as e:
+        raise ScoringError(f"unparsable scores for {paper_title!r}") from e
+    if not isinstance(items, list):
+        raise ScoringError(f"scores for {paper_title!r} are not a JSON array")
+
+    wanted = {i for i, _ in batch}
+    scores: dict[int, dict] = {}
+    for item in items:
+        try:
+            i = int(item["i"])
+            relevance = float(item["relevance"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if i in wanted:
+            scores[i] = {"summary": str(item.get("summary", "")), "relevance": relevance}
+    return scores
 
 
 async def score_chunks(
-    client: genai.Client,
     query: str,
     chunks: list[str],
     paper_id: str,
     paper_title: str,
     semaphore: asyncio.Semaphore,
 ) -> list[dict]:
-    """Score all chunks for a single paper concurrently."""
-    tasks = [
-        _score_one(client, query, chunk, paper_title, semaphore)
-        for chunk in chunks
-    ]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    """Score all chunks of one paper, CHUNKS_PER_CALL per call."""
+    indexed = list(enumerate(chunks))
+    batches = [indexed[k:k + CHUNKS_PER_CALL] for k in range(0, len(indexed), CHUNKS_PER_CALL)]
+    results = await asyncio.gather(
+        *(_score_batch(query, b, paper_title, semaphore) for b in batches),
+        return_exceptions=True,
+    )
 
     scored = []
-    for i, result in enumerate(results):
+    for batch, result in zip(batches, results):
         if isinstance(result, Exception):
-            logger.warning("Chunk scoring failed for %s chunk %d: %s", paper_id, i, result)
+            logger.warning("Chunk scoring failed for %s chunks %d-%d: %s",
+                           paper_id, batch[0][0], batch[-1][0], result)
             continue
-        scored.append({
-            "summary": result["summary"],
-            "relevance": result["relevance"],
-            "paper_id": paper_id,
-            "paper_title": paper_title,
-            "chunk_index": i,
-        })
-
+        for i, _ in batch:
+            if i not in result:
+                logger.warning("No score for %s chunk %d", paper_id, i)
+                continue
+            scored.append({
+                **result[i],
+                "paper_id": paper_id,
+                "paper_title": paper_title,
+                "chunk_index": i,
+            })
     return scored
 
 
@@ -143,29 +147,24 @@ async def prepare_evidence_async(
 
     Returns {"evidence": chunks with summaries and relevance scores, sorted by
     relevance, "chunks_scored": int, "chunks_failed": int}. Failed chunks are
-    ones whose score call raised or came back empty or unparsable.
+    ones whose batch call raised or whose score was missing or unparsable.
     """
-    client = genai.Client()
     semaphore = asyncio.Semaphore(MAX_CONCURRENT)
-    all_scored: list[dict] = []
-    chunks_failed = 0
-
+    jobs = []
     for paper in papers:
         text = paper.get("full_text", "")
         if not text:
             continue
-
-        paper_id = paper.get("paper_id", "unknown")
-        paper_title = paper.get("title", "Untitled")
-
         chunks = chunk_text(text)
-        scored = await score_chunks(
-            client, query, chunks, paper_id, paper_title, semaphore,
-        )
-        all_scored.extend(scored)
-        chunks_failed += len(chunks) - len(scored)
+        jobs.append((chunks, score_chunks(
+            query, chunks, paper.get("paper_id", "unknown"),
+            paper.get("title", "Untitled"), semaphore,
+        )))
 
-    # Filter by min_score and sort by relevance (descending)
+    results = await asyncio.gather(*(job for _, job in jobs))
+    all_scored = [s for scored in results for s in scored]
+    chunks_failed = sum(len(chunks) for chunks, _ in jobs) - len(all_scored)
+
     filtered = [s for s in all_scored if s["relevance"] >= min_score]
     filtered.sort(key=lambda s: s["relevance"], reverse=True)
 
