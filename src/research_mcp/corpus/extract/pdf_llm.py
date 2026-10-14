@@ -11,8 +11,8 @@ PDF text layer: Luna number recall 0.872 / precision 0.996, word recall 0.881,
 76 s, 32.7k in / 3.2k out tokens; Sol 0.888 / 1.000, 0.882, 128 s, 55.6k in /
 5.2k out. Equal quality, so the cheaper and faster model leads.
 
-Replaced the Gemini Flash path: Gemini is critique-only since 2026-07-14, so
-that fallback failed on every call.
+Replaced the Gemini Flash path, which failed on every call while Gemini was
+critique-only (2026-07-14..10-14); the operator chose GPT for this fallback.
 """
 from __future__ import annotations
 

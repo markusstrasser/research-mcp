@@ -1,8 +1,8 @@
 """Claude calls through the llmx subscription transport.
 
 The synthesis tools (ask_papers, prepare_evidence, extract_table) used Gemini, which
-needs GEMINI_API_KEY; under the 2026-07-14 critique-only key policy that key is absent
-here, so every call failed with "No API key was provided". Claude through
+needs GEMINI_API_KEY; under the 2026-07-14..10-14 critique-only key policy that key was
+absent here, so every call failed with "No API key was provided". Claude through
 `llmx chat --subscription` bills the plan, not an API key.
 
 llmx is not importable from this venv, so we shell out. subprocess.run(timeout=) can

@@ -214,20 +214,18 @@ def test_resolve_doi_not_found_only_when_both_404():
 # -- feature extraction -----------------------------------------------------------
 
 def test_feature_extraction_marks_heuristic_only_when_gemini_fails(monkeypatch):
-    from google import genai
+    from research_mcp import gemini
 
-    def boom(*a, **k):
-        raise RuntimeError("no key")
-
-    monkeypatch.setattr(genai, "Client", boom)
+    for var in gemini._KEY_VARS:
+        monkeypatch.delenv(var, raising=False)
     features = extract_quality_features("Randomized double-blind trial in 100 patients.")
     assert features["feature_source"] == "heuristic"
-    assert "no key" in features["feature_enrichment_error"]
+    assert "no Gemini API key" in features["feature_enrichment_error"]
     assert features["study_design"] == "RCT"
 
 
 def test_feature_extraction_empty_model_output_is_not_enrichment(monkeypatch):
-    from google import genai
+    from research_mcp import gemini
 
     class _Resp:
         text = ""
@@ -239,14 +237,14 @@ def test_feature_extraction_empty_model_output_is_not_enrichment(monkeypatch):
     class _Client:
         models = _Models()
 
-    monkeypatch.setattr(genai, "Client", lambda *a, **k: _Client())
+    monkeypatch.setattr(gemini, "client", lambda: _Client())
     features = extract_quality_features("Cohort study of 500 participants.")
     assert features["feature_source"] == "heuristic"
     assert "empty" in features["feature_enrichment_error"]
 
 
 def test_feature_extraction_marks_gemini_enrichment(monkeypatch):
-    from google import genai
+    from research_mcp import gemini
 
     class _Resp:
         text = json.dumps({"study_design": "cohort", "sample_size": 500})
@@ -258,7 +256,7 @@ def test_feature_extraction_marks_gemini_enrichment(monkeypatch):
     class _Client:
         models = _Models()
 
-    monkeypatch.setattr(genai, "Client", lambda *a, **k: _Client())
+    monkeypatch.setattr(gemini, "client", lambda: _Client())
     features = extract_quality_features("Some study text.")
     assert features["feature_source"] == "heuristic+gemini"
     assert "feature_enrichment_error" not in features

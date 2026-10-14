@@ -6,6 +6,8 @@ import time
 
 from google import genai
 
+from . import gemini
+
 logger = logging.getLogger(__name__)
 
 # Current agents per ai.google.dev/gemini-api/docs/deep-research (read 2026-09-25):
@@ -120,7 +122,7 @@ async def run_deep_research(
     Returns:
         dict with report text, citations, status, and timing.
     """
-    client = genai.Client()
+    client = gemini.client()
     t0 = time.monotonic()
 
     # Build config
@@ -208,7 +210,7 @@ async def run_deep_research(
 
 async def get_deep_research(interaction_id: str) -> dict:
     """Check status / retrieve results of a previously started deep research."""
-    client = genai.Client()
+    client = gemini.client()
     interaction = await client.aio.interactions.get(interaction_id)
 
     result = {

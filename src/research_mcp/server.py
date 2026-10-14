@@ -148,7 +148,7 @@ def create_mcp(
             "- deep_research — autonomous multi-step web research (~$1-3/task, ~$3-7 with use_max; most finish within 20 min)\n"
             "- get_deep_research_status — check/retrieve results of a prior deep_research call\n\n"
             "--- Operational gotchas ---\n"
-            "- prepare_evidence, ask_papers and extract_table call Claude through `llmx chat --subscription` (no API key; slower than an API: expect minutes for many papers). llmx exit 6 means the plan limit is exhausted; do not retry. deep_research still calls Gemini and needs GEMINI_API_KEY, which the 2026-07-14 critique-only policy leaves out of ~/.env.\n"
+            "- prepare_evidence, ask_papers and extract_table call Claude through `llmx chat --subscription` (no API key; slower than an API: expect minutes for many papers). llmx exit 6 means the plan limit is exhausted; do not retry. deep_research calls Gemini with GEMINI_API_KEY_METERED.\n"
             "- S2 effective rate limit is ~1 req/5sec. Surveillance scripts need 4-5s delays.\n"
             "- S2 hits 403 intermittently. Switch to backend:\"openalex\" (general) or backend:\"europepmc\" (biomedical, returns full abstracts) for the rest of the session.\n"
             "- S2 misses landmark papers by keyword. Use backend:\"openalex\" for known-item retrieval.\n"
@@ -1198,7 +1198,7 @@ def create_mcp(
         Launches an async research job that conducts ~80-160 web searches,
         reads sources, and produces a synthesis report with citations.
         Most jobs complete within 20 minutes (limit 60). Cost: ~$1-3 per task,
-        ~$3-7 with use_max. Needs GEMINI_API_KEY.
+        ~$3-7 with use_max. Needs GEMINI_API_KEY_METERED (or GEMINI_API_KEY).
 
         Use for: comprehensive literature surveys, multi-source investigations,
         questions requiring synthesis across many web sources.

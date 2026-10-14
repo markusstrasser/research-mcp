@@ -719,7 +719,9 @@ def extract_quality_features(text: str) -> dict:
     )
 
     try:
-        client = genai.Client()
+        from . import gemini
+
+        client = gemini.client()
         response = client.models.generate_content(
             # gemini-3.1-flash-lite-preview shut down 2026-05-25 (Google deprecations
             # page); 3.5-flash-lite is its successor. Thought tokens count against

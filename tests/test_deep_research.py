@@ -27,7 +27,7 @@ class FakeInteractions:
 async def test_timeout_returns_running_without_cancel(monkeypatch):
     interactions = FakeInteractions()
     client = SimpleNamespace(aio=SimpleNamespace(interactions=interactions))
-    monkeypatch.setattr(deep_research.genai, "Client", lambda: client)
+    monkeypatch.setattr(deep_research.gemini, "client", lambda: client)
     monkeypatch.setattr(deep_research, "POLL_INTERVAL", 0)
 
     result = await deep_research.run_deep_research("q", timeout=0, use_max=True)
@@ -47,7 +47,7 @@ def _completed_client(monkeypatch, steps):
             return SimpleNamespace(id=interaction_id, status="completed", steps=steps, usage=None)
 
     client = SimpleNamespace(aio=SimpleNamespace(interactions=Done()))
-    monkeypatch.setattr(deep_research.genai, "Client", lambda: client)
+    monkeypatch.setattr(deep_research.gemini, "client", lambda: client)
 
 
 @pytest.mark.anyio
