@@ -11,8 +11,9 @@ Both accept inclusive ``publishedAfter``/``publishedBefore`` bounds and a
 ≈25, embedding ≈15); ``limit`` only trims.
 
 This fills the AI/ML gap where Semantic Scholar keyword search returns empty.
-Results carry ``paper_id="arXiv:<id>"``, which S2's ``get_paper`` resolves,
-so ``save_paper`` works on them unchanged.
+arXiv hits carry ``paper_id="arXiv:<id>"``; ``save_paper`` resolves them via S2
+and falls back to the arXiv export API for papers S2 has not indexed yet.
+alphaXiv-only papers (slug ids) carry ``alphaxiv:<slug>`` and cannot be saved.
 
 Endpoint shape taken from alphaXiv/OpenResearch ``src/client.rs``
 (``paper_discovery_url``), verified live 2026-10-14.
@@ -24,7 +25,9 @@ import time
 
 import httpx
 
-log = logging.getLogger(__name__)
+from research_mcp.arxiv import is_arxiv_id
+
+log =logging.getLogger(__name__)
 
 ALPHAXIV_BASE = "https://api.alphaxiv.org"
 STRATEGIES = ("keyword", "embedding")
@@ -102,19 +105,24 @@ class AlphaXiv:
             snippets.append({"page": s.get("pageNumber"), "text": text})
             if len(snippets) == MAX_SNIPPETS:
                 break
+        # alphaXiv also hosts papers that are not on arXiv; their ids are slugs
+        # (e.g. "2610.textgrain-entropy-calibrated-watermarking"). Label them
+        # alphaxiv:<slug> so nothing treats them as arXiv records.
+        on_arxiv = is_arxiv_id(arxiv_id)
         paper = {
-            "paper_id": f"arXiv:{arxiv_id}" if arxiv_id else "",
+            "paper_id": f"arXiv:{arxiv_id}" if on_arxiv else f"alphaxiv:{arxiv_id}",
             "doi": None,
             "title": raw.get("title", ""),
             "abstract": raw.get("abstract"),
             "authors": [],
             "year": year,
             "publication_date": date[:10] or None,
-            "venue": "arXiv",
+            "venue": "arXiv" if on_arxiv else "alphaXiv",
             "citation_count": None,
             "votes": raw.get("votes"),
-            "external_ids": {"ArXiv": arxiv_id} if arxiv_id else {},
-            "open_access_url": f"https://arxiv.org/pdf/{arxiv_id}" if arxiv_id else None,
+            "external_ids": {"ArXiv": arxiv_id} if on_arxiv else {"alphaXiv": arxiv_id},
+            "open_access_url": f"https://arxiv.org/pdf/{arxiv_id}" if on_arxiv else None,
+            "url": f"https://www.alphaxiv.org/abs/{arxiv_id}",
             "source_backend": "alphaxiv",
         }
         if snippets:

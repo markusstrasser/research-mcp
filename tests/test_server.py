@@ -317,3 +317,26 @@ async def test_search_papers_date_filter_rejected_off_alphaxiv(mcp):
         })
         data = json.loads(result.content[0].text)
     assert "only supported" in data["error"]
+
+
+@pytest.mark.anyio
+@respx.mock
+async def test_save_paper_arxiv_falls_back_when_s2_lags(mcp):
+    from research_mcp.arxiv import ARXIV_API
+    from tests.test_arxiv_meta import FEED
+
+    respx.get(f"{S2_BASE}/paper/arXiv:2610.14789").mock(return_value=httpx.Response(404))
+    respx.get(ARXIV_API).mock(return_value=httpx.Response(200, text=FEED))
+    async with Client(mcp) as client:
+        result = await client.call_tool("save_paper", {"paper_id": "arXiv:2610.14789"})
+        data = json.loads(result.content[0].text)
+        assert data == {"saved": "Training-Free BioNEL-RAG: Entity Linking", "paper_id": "arXiv:2610.14789"}
+        got = json.loads((await client.call_tool("get_paper", {"paper_id": "arXiv:2610.14789"})).content[0].text)
+        assert got["authors"] == ["Ziyi Chen", "A. Other"]
+
+
+@pytest.mark.anyio
+async def test_save_paper_rejects_alphaxiv_slug(mcp):
+    async with Client(mcp) as client:
+        result = await client.call_tool("save_paper", {"paper_id": "alphaxiv:2610.some-slug"})
+        assert "alphaXiv-hosted" in json.loads(result.content[0].text)["error"]

@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
@@ -20,6 +21,7 @@ from research_mcp.discovery import SemanticScholar
 from research_mcp.openalex import OpenAlex
 from research_mcp.europepmc import EuropePMC
 from research_mcp.alphaxiv import AlphaXiv
+from research_mcp.arxiv import get_arxiv_paper
 from research_mcp.pubmed import PubMed
 from research_mcp.papers import corpus_store, download_paper, download_url, extract_text
 from research_mcp.corpus.identity import parse_source_identifier
@@ -554,8 +556,10 @@ def create_mcp(
         metadata from S2 and stores locally.
 
         Args:
-            paper_id: S2 paper ID (40-char hex hash) or OpenAlex W-prefixed ID.
-                      W-prefixed IDs are resolved via OpenAlex automatically.
+            paper_id: S2 paper ID (40-char hex hash), OpenAlex W-prefixed ID, or
+                      arXiv:<id>. W-prefixed IDs are resolved via OpenAlex
+                      automatically; arXiv ids fall back to the arXiv API when S2
+                      has not indexed the paper yet or is unavailable.
         """
         s2 = ctx.lifespan_context["s2"]
         oa = ctx.lifespan_context["oa"]
@@ -575,14 +579,33 @@ def create_mcp(
             db.upsert_paper(paper)
             return {"saved": paper["title"], "paper_id": paper["paper_id"]}
 
+        if paper_id.lower().startswith("alphaxiv:"):
+            return {"error": f"{paper_id} is an alphaXiv-hosted paper, not on arXiv or Semantic "
+                             "Scholar; no metadata source to save it from."}
+
+        arxiv_id = paper_id.split(":", 1)[1] if paper_id.lower().startswith("arxiv:") else None
+        s2_failure = None
         try:
             paper = s2.get_paper(paper_id)
-        except RetryError as e:
-            cause = e.last_attempt.exception() if e.last_attempt else e
-            log.warning("S2 get_paper failed after retries: %s", cause)
-            return {"error": f"Semantic Scholar rate-limited or unavailable. ({cause})"}
+        except (RetryError, httpx.HTTPError) as e:
+            cause = e.last_attempt.exception() if isinstance(e, RetryError) and e.last_attempt else e
+            log.warning("S2 get_paper failed: %s", cause)
+            paper, s2_failure = None, cause
+        if paper is None and arxiv_id:
+            # S2 lags new arXiv submissions by days; arXiv itself is authoritative.
+            try:
+                paper = get_arxiv_paper(arxiv_id)
+            except (ValueError, httpx.HTTPError, ET.ParseError) as e:
+                return {"error": f"{paper_id}: S2 {'failed (' + str(s2_failure) + ')' if s2_failure else 'has no record'}, "
+                                 f"arXiv lookup failed ({e})"}
+            if paper is not None:
+                log.info("Saved %s from the arXiv API (S2 %s)", paper_id,
+                         "unavailable" if s2_failure else "not yet indexed")
         if paper is None:
-            return {"error": f"Paper {paper_id} not found on Semantic Scholar"}
+            if s2_failure:
+                return {"error": f"Semantic Scholar rate-limited or unavailable. ({s2_failure})"}
+            return {"error": f"Paper {paper_id} not found on Semantic Scholar"
+                             + (" or arXiv" if arxiv_id else "")}
         db.upsert_paper(paper)
         return {"saved": paper["title"], "paper_id": paper["paper_id"]}
 

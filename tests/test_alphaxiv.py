@@ -94,3 +94,14 @@ def test_unexpected_payload_raises():
     respx.get(KEYWORD_URL).mock(return_value=httpx.Response(200, json={"error": {"message": "bad"}}))
     with pytest.raises(RuntimeError):
         _ax().search("q")
+
+
+@respx.mock
+def test_non_arxiv_slug_is_not_labelled_arxiv():
+    slug = "2610.textgrain-entropy-calibrated-watermarking"
+    respx.get(KEYWORD_URL).mock(return_value=httpx.Response(200, json=[{**FAKE_HIT, "paperId": slug}]))
+    r = _ax().search("watermarking")[0]
+    assert r["paper_id"] == f"alphaxiv:{slug}"
+    assert r["external_ids"] == {"alphaXiv": slug}
+    assert r["open_access_url"] is None
+    assert r["url"] == f"https://www.alphaxiv.org/abs/{slug}"
