@@ -128,6 +128,19 @@ def _unpaywall_pdf_urls(doi: Optional[str], attempts: list[tuple[str, str]]) -> 
     return out
 
 
+def _cached_with_text(paper_id: str) -> bool:
+    """True if the store holds this paper with a PDF or a parse to read.
+
+    Citation or metadata imports create records with only metadata.json; those
+    must not count as a download cache hit (10.1002/humu.23626, 2026-10-14).
+    """
+    store = corpus_store()
+    if not store.exists(paper_id):
+        return False
+    rec = store.get(paper_id)
+    return rec.pdf_path.exists() or any((d / "page.md").exists() for d in rec.parsed_dirs())
+
+
 def download_paper(doi: str) -> str:
     """Download a paper by DOI and ingest into the canonical store.
 
@@ -138,8 +151,8 @@ def download_paper(doi: str) -> str:
     """
     paper_id = ps.derive_paper_id(doi=doi)
 
-    # Cache check — if already in the store, return without downloading.
-    if corpus_store().exists(paper_id):
+    # Cache check: a stored record with text needs no download.
+    if _cached_with_text(paper_id):
         return paper_id
 
     with tempfile.TemporaryDirectory(prefix="research-mcp-dl-") as td:
@@ -238,7 +251,7 @@ def download_url(url: str, name: Optional[str] = None) -> str:
     if derived:
         try:
             cached_id = ps.derive_paper_id(**derived)
-            if corpus_store().exists(cached_id):
+            if _cached_with_text(cached_id):
                 return cached_id
         except ps.PaperStoreError:
             pass
@@ -317,7 +330,7 @@ def extract_text(paper_id: str) -> tuple[str, str]:
     if not pdf_path.exists():
         raise FileNotFoundError(f"No paper.pdf for {paper_id} at {pdf_path}")
 
-    # 2. Gemini fallback via the research-mcp corpus package.
+    # 2. GPT vision fallback via the research-mcp corpus package.
     try:
         from research_mcp.corpus.extract import pdf_llm
 

@@ -170,3 +170,14 @@ def test_wrong_paper_rejected_and_next_source_used(monkeypatch, tmp_path):
     assert papers.download_paper("10.1093/oep/gpz057") == "pid"
     import pymupdf
     assert "Immigration" in pymupdf.open(stream=ingested["text"], filetype="pdf")[0].get_text()
+
+
+def test_metadata_only_record_is_not_a_cache_hit(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    rec = SimpleNamespace(pdf_path=tmp_path / "paper.pdf", parsed_dirs=lambda: [])
+    store = SimpleNamespace(exists=lambda pid: True, get=lambda pid: rec)
+    monkeypatch.setattr(papers, "corpus_store", lambda: store)
+    assert not papers._cached_with_text("doi_x")
+    rec.pdf_path.write_bytes(b"%PDF")
+    assert papers._cached_with_text("doi_x")
