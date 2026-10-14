@@ -115,3 +115,21 @@ def test_complete_kills_a_hung_llmx(monkeypatch, tmp_path):
     monkeypatch.setattr(llm.subprocess, "Popen", ShortWait)
     with pytest.raises(llm.LLMError, match="timed out"):
         llm.complete("q", timeout=1)
+
+
+@pytest.mark.anyio
+async def test_missing_or_empty_summary_is_a_failure(fake_llm):
+    """Synthesis reads only the summary: a score without one is not a scored chunk."""
+    def reply(prompt):
+        idx = _indices(prompt)
+        items = [{"i": idx[0], "relevance": 9},            # summary missing
+                 {"i": idx[1], "summary": "  ", "relevance": 9}]  # summary blank
+        items += [{"i": i, "summary": f"s{i}", "relevance": 9} for i in idx[2:]]
+        return json.dumps(items)
+
+    calls = fake_llm(reply)
+    prepared = await rcs.prepare_evidence_async("question", [PAPER])
+    n_chunks = len(rcs.chunk_text(PAPER["full_text"]))
+    assert prepared["chunks_failed"] == 2 * len(calls)
+    assert prepared["chunks_scored"] == n_chunks - 2 * len(calls)
+    assert all(e["summary"].strip() for e in prepared["evidence"])

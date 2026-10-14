@@ -17,21 +17,29 @@ POLL_INTERVAL = 10  # seconds between status checks
 DEFAULT_TIMEOUT = 1200
 
 
-def _extract_from_steps(steps) -> tuple[list[str], list[dict], list[str]]:
-    """Pull report text, citations, and thinking summaries from an Interaction.
+def _extract_from_steps(steps) -> dict:
+    """Pull report text, citations, thinking summaries and step errors from an Interaction.
 
     google-genai 2.x restructured the response: the flat 1.x `interaction.outputs`
     (items with .type/.text/.annotations) became `interaction.steps` — a union
     discriminated by `.type`. Report text + citations now live inside
     ModelOutputStep.content[] → TextContent(.text, .annotations); thinking is
-    ThoughtStep.summary. Defensive getattr so a schema tweak degrades, not crashes.
+    ThoughtStep.summary (a list of content items); a ModelOutputStep may carry
+    an `.error` Status. getattr keeps a schema tweak from crashing, and the
+    caller turns an empty report into a visible failure via _report_failure.
     """
     report_parts: list[str] = []
     citations: list[dict] = []
     thinking_parts: list[str] = []
+    step_errors: list[str] = []
+    step_types: list[str] = []
     for step in steps or []:
         stype = getattr(step, "type", None)
+        step_types.append(str(stype))
         if stype == "model_output":
+            err = getattr(step, "error", None)
+            if err:
+                step_errors.append(getattr(err, "message", None) or str(err))
             for part in getattr(step, "content", None) or []:
                 if getattr(part, "type", None) != "text":
                     continue
@@ -47,9 +55,41 @@ def _extract_from_steps(steps) -> tuple[list[str], list[dict], list[str]]:
                         })
         elif stype == "thought":
             summary = getattr(step, "summary", None)
-            if summary:
-                thinking_parts.append(summary if isinstance(summary, str) else str(summary))
-    return report_parts, citations, thinking_parts
+            if isinstance(summary, str):
+                thinking_parts.append(summary)
+            elif summary:
+                text = "\n".join(t for t in (getattr(s, "text", None) for s in summary) if t)
+                if text:
+                    thinking_parts.append(text)
+    return {
+        "report": "\n".join(report_parts),
+        "citations": _dedupe_citations(citations),
+        "thinking": thinking_parts,
+        "step_errors": step_errors,
+        "step_types": step_types,
+    }
+
+
+def _report_failure(interaction_id: str, extracted: dict) -> dict | None:
+    """A completed interaction whose report came out empty is a failure, not a result.
+
+    Returns the error payload (status "empty_report") or None when there is text.
+    Empty means the response shape did not match _extract_from_steps or the agent
+    produced no text; either way the caller must not read it as finished research.
+    """
+    if extracted["report"].strip():
+        return None
+    detail = f"step types seen: {sorted(set(extracted['step_types'])) or 'none'}"
+    if extracted["step_errors"]:
+        detail += f"; step errors: {extracted['step_errors']}"
+    return {
+        "status": "empty_report",
+        "interaction_status": "completed",
+        "interaction_id": interaction_id,
+        "error": ("Interaction completed but no report text was extracted "
+                  f"({detail}). The response schema may have changed; this is a "
+                  "tool failure, not an empty finding."),
+    }
 
 
 def _dedupe_citations(citations: list[dict]) -> list[dict]:
@@ -127,9 +167,13 @@ async def run_deep_research(
         }
 
     # Extract text and citations from steps (google-genai 2.x response shape)
-    report_parts, citations, thinking_parts = _extract_from_steps(interaction.steps)
-    report = "\n".join(report_parts)
-    unique_citations = _dedupe_citations(citations)
+    extracted = _extract_from_steps(getattr(interaction, "steps", None))
+    failure = _report_failure(interaction_id, extracted)
+    if failure:
+        return {**failure, "elapsed_seconds": elapsed}
+    report = extracted["report"]
+    unique_citations = extracted["citations"]
+    thinking_parts = extracted["thinking"]
 
     # Usage stats
     usage = {}
@@ -154,6 +198,10 @@ async def run_deep_research(
 
     if thinking_parts:
         result["thinking_summary"] = "\n".join(thinking_parts)
+    if extracted["step_errors"]:
+        # Text came back, but a model_output step also reported an error: the
+        # report may be partial.
+        result["step_errors"] = extracted["step_errors"]
 
     return result
 
@@ -168,10 +216,15 @@ async def get_deep_research(interaction_id: str) -> dict:
         "interaction_id": interaction_id,
     }
 
-    if interaction.status == "completed" and getattr(interaction, "steps", None):
-        report_parts, citations, _ = _extract_from_steps(interaction.steps)
-        result["report"] = "\n".join(report_parts)
-        result["report_chars"] = len(result["report"])
-        result["citations"] = _dedupe_citations(citations)
+    if interaction.status == "completed":
+        extracted = _extract_from_steps(getattr(interaction, "steps", None))
+        failure = _report_failure(interaction_id, extracted)
+        if failure:
+            return failure
+        result["report"] = extracted["report"]
+        result["report_chars"] = len(extracted["report"])
+        result["citations"] = extracted["citations"]
+        if extracted["step_errors"]:
+            result["step_errors"] = extracted["step_errors"]
 
     return result

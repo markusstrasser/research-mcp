@@ -66,7 +66,9 @@ async def _score_batch(
     """Score a batch of (index, chunk) pairs; returns {index: {summary, relevance}}.
 
     Indices the reply omits or garbles are absent from the result: a missing
-    score is a failure, never relevance 0.
+    score is a failure, never relevance 0. So is a missing or empty summary —
+    synthesis (cag.ask_corpus_rcs) reads only the summary, so a scored chunk
+    without one would enter the evidence with no content.
     """
     excerpts = "\n\n".join(f"<excerpt i={i}>\n{chunk}\n</excerpt>" for i, chunk in batch)
     prompt = (
@@ -97,10 +99,13 @@ async def _score_batch(
         try:
             i = int(item["i"])
             relevance = float(item["relevance"])
+            summary = item["summary"]
         except (KeyError, TypeError, ValueError):
             continue
+        if not isinstance(summary, str) or not summary.strip():
+            continue
         if i in wanted:
-            scores[i] = {"summary": str(item.get("summary", "")), "relevance": relevance}
+            scores[i] = {"summary": summary, "relevance": relevance}
     return scores
 
 
@@ -147,7 +152,8 @@ async def prepare_evidence_async(
 
     Returns {"evidence": chunks with summaries and relevance scores, sorted by
     relevance, "chunks_scored": int, "chunks_failed": int}. Failed chunks are
-    ones whose batch call raised or whose score was missing or unparsable.
+    ones whose batch call raised or whose score or summary was missing or
+    unparsable.
     """
     semaphore = asyncio.Semaphore(MAX_CONCURRENT)
     jobs = []

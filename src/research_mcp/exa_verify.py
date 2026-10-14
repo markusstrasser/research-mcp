@@ -16,6 +16,8 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
+VERDICTS = ("supported", "contradicted", "insufficient")
+
 VERIFICATION_SCHEMA = {
     "type": "object",
     "properties": {
@@ -70,6 +72,56 @@ def get_exa_client():
     return Exa(api_key=api_key)
 
 
+def _schema_errors(answer: dict, required: list[str], *, quote_required: bool) -> list[str]:
+    """List how `answer` violates the verdict schema; empty means valid."""
+    errors = [f"missing {f}" for f in required if f not in answer]
+    if "verdict" in answer and answer["verdict"] not in VERDICTS:
+        errors.append(f"invalid verdict {answer['verdict']!r}")
+    for f in ("evidence_summary", "supporting_quote"):
+        if f in required and f in answer and not isinstance(answer[f], str):
+            errors.append(f"{f} is not a string")
+    if "confidence" in answer:
+        c = answer["confidence"]
+        if isinstance(c, bool) or not isinstance(c, (int, float)):
+            errors.append(f"confidence is not a number: {c!r}")
+        elif not 0 <= c <= 1:
+            errors.append(f"confidence {c} outside 0-1")
+    if (quote_required and answer.get("verdict") in ("supported", "contradicted")
+            and not str(answer.get("supporting_quote") or "").strip()):
+        errors.append(f"{answer['verdict']} verdict without a supporting_quote")
+    return errors
+
+
+def _parse_answer(answer: Any, required: list[str], *, quote_required: bool = False) -> dict:
+    """Map Exa's structured answer onto the result fields.
+
+    A valid answer passes through. Anything else — a string fallback, a missing
+    or mistyped required field, an out-of-enum verdict — is NOT a verdict: the
+    result gets verdict "insufficient", confidence 0, schema_valid False, the
+    violations under schema_errors and an `error` key, so a malformed reply never
+    reads as an evidence assessment.
+    """
+    errors = (_schema_errors(answer, required, quote_required=quote_required)
+              if isinstance(answer, dict)
+              else [f"answer is {type(answer).__name__}, not a JSON object"])
+    if not errors:
+        fields = {f: answer[f] for f in required}
+        fields["schema_valid"] = True
+        return fields
+
+    fields = {f: "" for f in required}
+    fields.update(verdict="insufficient", confidence=0.0, schema_valid=False,
+                  schema_errors=errors, error="schema_invalid: " + "; ".join(errors))
+    if isinstance(answer, dict):
+        summary = answer.get("evidence_summary")
+        fields["evidence_summary"] = summary if isinstance(summary, str) else ""
+        fields["raw_answer"] = answer
+    else:
+        fields["evidence_summary"] = str(answer) if answer else ""
+    log.info("Exa answer failed schema validation: %s", errors)
+    return fields
+
+
 def _cache_key(claim: str) -> str:
     """Deterministic cache key for a claim."""
     normalized = claim.strip().lower()
@@ -98,7 +150,7 @@ def exa_verify_claim(
     if db and not no_cache:
         key = _cache_key(claim)
         cached = db.get_cache(key, max_age_days=7)
-        if cached:
+        if cached and cached.get("schema_valid"):
             cached["cached"] = True
             return cached
 
@@ -123,29 +175,8 @@ def exa_verify_claim(
         }
     latency_ms = round((time.monotonic() - start) * 1000)
 
-    # Parse answer — may be dict (schema worked) or str (fallback)
-    answer = response.answer
-    if isinstance(answer, dict):
-        verdict = answer.get("verdict", "insufficient")
-        evidence_summary = answer.get("evidence_summary", "")
-        confidence = answer.get("confidence", 0.5)
-        schema_valid = True
-    elif isinstance(answer, str):
-        # Schema fallback — raw string answer
-        verdict = "insufficient"
-        evidence_summary = answer
-        confidence = 0.0
-        schema_valid = False
-        log.info("Exa returned string instead of schema dict — falling back")
-    else:
-        verdict = "insufficient"
-        evidence_summary = str(answer)
-        confidence = 0.0
-        schema_valid = False
-
-    # Normalize verdict
-    if verdict not in ("supported", "contradicted", "insufficient"):
-        verdict = "insufficient"
+    # Parse answer — a dict when the schema worked, else a string fallback
+    fields = _parse_answer(response.answer, VERIFICATION_SCHEMA["required"])
 
     # Build citations from response
     citations = []
@@ -166,19 +197,16 @@ def exa_verify_claim(
         cost_dollars = response.cost_dollars.total
 
     result = {
-        "verdict": verdict,
-        "evidence_summary": evidence_summary,
-        "confidence": confidence,
+        **fields,
         "key_source": key_source,
         "citations": citations,
         "cost_dollars": cost_dollars,
         "cached": False,
-        "schema_valid": schema_valid,
         "latency_ms": latency_ms,
     }
 
-    # Cache the result
-    if db:
+    # Cache only a valid verdict: a malformed reply must not stick for 7 days
+    if db and result["schema_valid"]:
         db.set_cache(_cache_key(claim), result)
 
     return result
@@ -213,7 +241,7 @@ def exa_verify_with_quote(
 
     if db and not no_cache:
         cached = db.get_cache(cache_k, max_age_days=7)
-        if cached:
+        if cached and cached.get("schema_valid"):
             cached["cached"] = True
             return cached
 
@@ -264,22 +292,7 @@ def exa_verify_with_quote(
         }
     latency_ms = round((time.monotonic() - start) * 1000)
 
-    answer = response.answer
-    if isinstance(answer, dict):
-        verdict = answer.get("verdict", "insufficient")
-        supporting_quote = answer.get("supporting_quote", "")
-        evidence_summary = answer.get("evidence_summary", "")
-        confidence = answer.get("confidence", 0.5)
-        schema_valid = True
-    else:
-        verdict = "insufficient"
-        supporting_quote = ""
-        evidence_summary = str(answer) if answer else ""
-        confidence = 0.0
-        schema_valid = False
-
-    if verdict not in ("supported", "contradicted", "insufficient"):
-        verdict = "insufficient"
+    fields = _parse_answer(response.answer, quote_schema["required"], quote_required=True)
 
     citations = []
     for c in response.citations or []:
@@ -294,19 +307,15 @@ def exa_verify_with_quote(
         cost_dollars = response.cost_dollars.total
 
     result = {
-        "verdict": verdict,
-        "supporting_quote": supporting_quote,
-        "evidence_summary": evidence_summary,
-        "confidence": confidence,
+        **fields,
         "source_url": source_url,
         "citations": citations,
         "cost_dollars": cost_dollars,
         "cached": False,
-        "schema_valid": schema_valid,
         "latency_ms": latency_ms,
     }
 
-    if db:
+    if db and result["schema_valid"]:
         db.set_cache(cache_k, result)
 
     return result
