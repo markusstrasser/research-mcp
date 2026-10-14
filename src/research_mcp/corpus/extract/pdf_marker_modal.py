@@ -5,7 +5,6 @@ authenticated can call this. The corpus CLI (uv tool installed globally)
 wires it up as `corpus ingest --parser marker-modal`.
 
 Deploy once:
-    modal secret create gemini-api-key GEMINI_API_KEY=$GEMINI_API_KEY
     uv run --with modal modal deploy ~/Projects/research-mcp/scripts/corpus_marker_modal.py
 
 Then from anywhere:

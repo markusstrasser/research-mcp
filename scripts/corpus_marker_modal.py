@@ -1,4 +1,4 @@
-"""Marker 2 on Modal — GPU PDF → markdown with Gemini LLM cleanup.
+"""Marker 2 on Modal — GPU PDF → markdown (no LLM cleanup by default).
 
 Marker 2 (surya-ocr≥0.22) serves its VLM through vLLM. The stock backend
 spawns `docker run vllm/vllm-openai…`, which Modal containers cannot do.
@@ -7,7 +7,11 @@ the same container and point Marker at it with SURYA_INFERENCE_URL.
 
 Defaults (operator 2026-07-21):
   - marker-pdf ≥2.0, --mode balanced
-  - --use_llm with gemini-3.8-flash (thinking_budget=0)
+  - no --use_llm. The 07-21 default ran Gemini 3.8 Flash cleanup; the Gemini
+    critique-only policy (reaffirmed 2026-09-23) excludes it, and the Modal
+    secret's key has been rejected since at least 2026-10-01 (54/54 October
+    parses: API_KEY_INVALID, Marker silently kept the non-LLM text). Re-enable
+    with parser_config {"use_llm": true} and a valid gemini-api-key secret.
   - L4 GPU (24 GB — T4 16 GB is tight for surya-ocr-2)
 
 Cost model (measured 2026-09-23, corpus-marker v4, 41-page PDF):
@@ -18,7 +22,6 @@ Cost model (measured 2026-09-23, corpus-marker v4, 41-page PDF):
   - min_containers=0 → idle cost = $0
 
 Deploy:
-  modal secret create gemini-api-key GEMINI_API_KEY=$GEMINI_API_KEY
   uv run --with modal modal deploy scripts/corpus_marker_modal.py
 
 Use through research-mcp / corpus-core ingest with parser marker-modal.
@@ -206,7 +209,7 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
                 "input_index": input_index}
 
     cfg = {
-        "use_llm": True,
+        "use_llm": False,
         "extract_images": True,
         "mode": "balanced",
         "llm_service": "marker.services.gemini.GoogleGeminiService",
@@ -328,7 +331,8 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
     except ImportError:
         marker_version = "unknown"
 
-    gemini = cfg.get("gemini_model_name", "unknown").replace(".", "_")
+    gemini = (cfg.get("gemini_model_name", "unknown").replace(".", "_")
+              if cfg.get("use_llm") else "nollm")
     parser_id = (
         f"marker-modal@{marker_version}"
         f"+{mode}+{gemini}+cfg-{cfg_md5[:8]}"
