@@ -23,7 +23,7 @@ from research_mcp.europepmc import EuropePMC
 from research_mcp.alphaxiv import AlphaXiv
 from research_mcp.arxiv import get_arxiv_paper
 from research_mcp.pubmed import PubMed
-from research_mcp.papers import IngestError, corpus_store, download_paper, download_url, extract_text
+from research_mcp.papers import DownloadError, IngestError, corpus_store, download_paper, download_url, extract_text
 from research_mcp.corpus.identity import parse_source_identifier
 from research_mcp.corpus.ingest import ingest_pdf, ingest_url
 from research_mcp.corpus.parse_health import parse_health_report
@@ -694,21 +694,29 @@ def create_mcp(
             # ingest into ~/Projects/corpus/ and return a store paper_id
             # (distinct from target_paper_id, which is the corpus row key).
             store_paper_id = None
+            failures: list[str] = []
             try:
                 if resolved_doi:
-                    store_paper_id = download_paper(resolved_doi)
+                    try:
+                        store_paper_id = download_paper(resolved_doi)
+                    except DownloadError as e:
+                        failures.append(str(e))
                 if not store_paper_id and url:
-                    store_paper_id = download_url(url)
+                    try:
+                        store_paper_id = download_url(url)
+                    except DownloadError as e:
+                        failures.append(str(e))
             except IngestError as e:
                 return {"error": str(e)}
 
             if not store_paper_id:
-                return {"error": f"Could not download PDF for doi={resolved_doi} url={url}"}
+                return {"error": "Could not download PDF: " + (" | ".join(failures) or
+                                                               "no DOI or URL to try")}
 
             pdf_path = corpus_store().paper_path(store_paper_id) / "paper.pdf"
 
             # Extract text — prefers parsed/paper.md, falls back to Gemini/PyMuPDF.
-            full_text = extract_text(store_paper_id)
+            full_text, text_source = extract_text(store_paper_id)
             if not full_text.strip():
                 return {"error": f"PDF ingested but no text extractable: {store_paper_id}"}
 
@@ -737,6 +745,7 @@ def create_mcp(
                 "pdf": pdf_path.name,
                 "size_mb": round(pdf_path.stat().st_size / 1_048_576, 1),
                 "text_chars": chars,
+                "text_source": text_source,
                 "est_tokens": est_tokens,
                 "preview": full_text[:500] + "..." if chars > 500 else full_text,
             }

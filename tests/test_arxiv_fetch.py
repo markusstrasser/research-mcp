@@ -19,7 +19,7 @@ def test_arxiv_pdf_url():
 def test_download_paper_tries_arxiv_pdf_first(monkeypatch):
     calls = []
 
-    def fake_dl(url, dest):
+    def fake_dl(url, dest, attempts):
         calls.append(url)
         return dest if "arxiv.org/pdf" in url else None
 
@@ -49,3 +49,43 @@ def test_ingest_failure_is_not_reported_as_download_failure(monkeypatch, tmp_pat
     monkeypatch.setattr(papers, "corpus_store", lambda: None)
     with pytest.raises(papers.IngestError, match="needs `modal`"):
         papers._ingest(pdf, doi="10.48550/arXiv.2406.02373")
+
+
+def _no_cache(monkeypatch):
+    monkeypatch.setattr(papers, "corpus_store",
+                        lambda: type("S", (), {"exists": lambda self, x: False})())
+
+
+def test_download_failure_lists_every_source(monkeypatch):
+    import pytest
+    import urllib.error
+
+    def fail(url, *a, **k):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(papers.urllib.request, "urlopen", fail)
+    _no_cache(monkeypatch)
+    with pytest.raises(papers.DownloadError) as exc:
+        papers.download_paper("10.1234/x.y")
+    sources = [s for s, _ in exc.value.attempts]
+    assert "unpaywall" in sources and "https://doi.org/10.1234/x.y" in sources
+    assert len(sources) >= len(papers.SCIHUB_MIRRORS) + 2
+    assert "connection refused" in str(exc.value)
+
+
+def test_local_write_error_is_not_a_source_failure(monkeypatch, tmp_path):
+    """Disk/permission errors must propagate, not read as 'this source had no PDF'."""
+    import pytest
+
+    class Resp:
+        headers = {"Content-Type": "application/pdf"}
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, *a): return b""
+
+    monkeypatch.setattr(papers.urllib.request, "urlopen", lambda *a, **k: Resp())
+    readonly = tmp_path / "ro"
+    readonly.mkdir()
+    readonly.chmod(0o500)
+    with pytest.raises(PermissionError):
+        papers._download_url("https://x/p.pdf", readonly / "p.pdf", [])

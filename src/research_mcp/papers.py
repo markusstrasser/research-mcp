@@ -11,11 +11,14 @@ Extraction pipeline (in order):
   3. PyMuPDF raw text (last-resort offline fallback)
 """
 
+import http.client
 import logging
 import os
 import re
 import shutil
+import ssl
 import tempfile
+import urllib.error
 import urllib.request
 import urllib.parse
 import json
@@ -27,6 +30,25 @@ from research_mcp.corpus.ingest import ingest_pdf
 from research_mcp.corpus.store import CorpusStore
 
 logger = logging.getLogger(__name__)
+
+# Errors that mean "this source could not serve the PDF". Anything else (disk
+# full, permission denied, a bug) propagates: it is not a property of the source.
+_NET_ERRORS = (
+    urllib.error.URLError,
+    http.client.HTTPException,
+    TimeoutError,
+    ConnectionError,
+    ssl.SSLError,
+)
+
+
+class DownloadError(RuntimeError):
+    """No source served a PDF. The message lists every source tried and why it failed."""
+
+    def __init__(self, what: str, attempts: list[tuple[str, str]]):
+        tried = "; ".join(f"{src}: {why}" for src, why in attempts) or "no sources tried"
+        super().__init__(f"no PDF for {what} ({tried})")
+        self.attempts = attempts
 
 
 def corpus_store() -> CorpusStore:
@@ -66,7 +88,7 @@ def _auto_parse_enabled() -> bool:
 _UNPAYWALL_EMAIL = os.environ.get("UNPAYWALL_EMAIL", "markus@synthoria.bio")
 
 
-def _unpaywall_pdf_urls(doi: Optional[str]) -> list[str]:
+def _unpaywall_pdf_urls(doi: Optional[str], attempts: list[tuple[str, str]]) -> list[str]:
     """Open-access PDF URLs for a DOI via the Unpaywall API ($0, no key — just an email).
 
     Returns every distinct candidate, best_oa_location first. Scanning all of
@@ -82,9 +104,15 @@ def _unpaywall_pdf_urls(doi: Optional[str]) -> list[str]:
         req = urllib.request.Request(url, headers={"User-Agent": "research-mcp/0.2"})
         with urllib.request.urlopen(req, timeout=20) as r:
             data = json.loads(r.read().decode("utf-8", "replace"))
-    except Exception as e:
-        logger.debug("unpaywall lookup failed for %s: %s", doi, e)
+    except urllib.error.HTTPError as e:
+        # 404 = Unpaywall has no record for this DOI, an ordinary "no OA copy".
+        attempts.append(("unpaywall", f"HTTP {e.code}"))
         return []
+    except (*_NET_ERRORS, json.JSONDecodeError) as e:
+        attempts.append(("unpaywall", f"lookup failed: {e}"))
+        return []
+    if not data.get("is_oa") and not data.get("oa_locations"):
+        attempts.append(("unpaywall", "no open-access copy"))
 
     locations = [data.get("best_oa_location") or {}, *(data.get("oa_locations") or [])]
     out: list[str] = []
@@ -100,12 +128,13 @@ def _unpaywall_pdf_urls(doi: Optional[str]) -> list[str]:
     return out
 
 
-def download_paper(doi: str) -> Optional[str]:
+def download_paper(doi: str) -> str:
     """Download a paper by DOI and ingest into the canonical store.
 
-    Returns the `paper_id` (e.g. ``doi_10_1234_test``) on success, ``None`` on
-    download failure; raises IngestError when the PDF downloaded but could not
-    be ingested. Cache-hit returns instantly without touching the network.
+    Returns the `paper_id` (e.g. ``doi_10_1234_test``). Raises DownloadError,
+    listing every source tried, when no source serves a PDF, and IngestError
+    when the PDF downloaded but could not be ingested. Cache-hit returns
+    instantly without touching the network.
     """
     paper_id = ps.derive_paper_id(doi=doi)
 
@@ -118,26 +147,27 @@ def download_paper(doi: str) -> Optional[str]:
         safe_name = re.sub(r"[^\w\-.]", "_", doi) + ".pdf"
         dest = td_path / safe_name
 
+        attempts: list[tuple[str, str]] = []
         pdf_path: Optional[Path] = None
         arxiv_pdf = _arxiv_pdf_url(doi)
         if (
             arxiv_pdf
         ):  # arXiv: go straight to the real PDF (Sci-Hub/doi.org can't serve it)
-            pdf_path = _download_url(arxiv_pdf, dest)
+            pdf_path = _download_url(arxiv_pdf, dest, attempts)
         if not pdf_path:
             for base_url in SCIHUB_MIRRORS:
-                pdf_path = _try_scihub(doi, base_url, dest)
+                pdf_path = _try_scihub(doi, base_url, dest, attempts)
                 if pdf_path:
                     break
         if not pdf_path:  # unpaywall: OA PDFs (eLife/Frontiers/bioRxiv/PMC/institutional repos) Sci-Hub lacks
-            for ua_url in _unpaywall_pdf_urls(doi):
-                pdf_path = _download_url(ua_url, dest)
+            for ua_url in _unpaywall_pdf_urls(doi, attempts):
+                pdf_path = _download_url(ua_url, dest, attempts)
                 if pdf_path:
                     break
         if not pdf_path:
-            pdf_path = _download_url(f"https://doi.org/{doi}", dest)
+            pdf_path = _download_url(f"https://doi.org/{doi}", dest, attempts)
         if not pdf_path:
-            return None
+            raise DownloadError(f"doi={doi}", attempts)
 
         return _ingest(pdf_path, doi=doi)
 
@@ -179,14 +209,14 @@ def _derive_id_from_url(url: str) -> dict:
     return {}
 
 
-def download_url(url: str, name: Optional[str] = None) -> Optional[str]:
+def download_url(url: str, name: Optional[str] = None) -> str:
     """Download a paper PDF from a direct URL and ingest into the store.
 
     Auto-derives DOI/PMID from common preprint URLs. Falls back to a
     sha-prefix paper_id when the URL is opaque.
 
-    Returns the `paper_id` on success, ``None`` on download failure; raises
-    IngestError when the PDF downloaded but could not be ingested.
+    Returns the `paper_id`. Raises DownloadError when the URL does not serve a
+    PDF and IngestError when the PDF downloaded but could not be ingested.
     """
     derived = _derive_id_from_url(url)
     # Fast path: if we can derive a paper_id from the URL alone and it's
@@ -208,9 +238,10 @@ def download_url(url: str, name: Optional[str] = None) -> Optional[str]:
 
         # An arXiv abs/pdf URL -> canonical /pdf/ (an /abs/ URL returns HTML, not a PDF).
         fetch_url = _arxiv_pdf_url(derived.get("doi")) or url
-        pdf_path = _download_url(fetch_url, dest)
+        attempts: list[tuple[str, str]] = []
+        pdf_path = _download_url(fetch_url, dest, attempts)
         if not pdf_path:
-            return None
+            raise DownloadError(f"url={url}", attempts)
 
         # If we couldn't derive identity from the URL, fall back to pdf_sha.
         if not derived:
@@ -244,8 +275,12 @@ def _ingest(pdf_path: Path, **id_fields) -> str:
         raise IngestError(f"downloaded {pdf_path.name} but ingest failed: {e}") from e
 
 
-def extract_text(paper_id: str) -> str:
-    """Return full-text markdown for ``paper_id``.
+def extract_text(paper_id: str) -> tuple[str, str]:
+    """Return ``(text, source)`` for ``paper_id``.
+
+    ``source`` names where the text came from: ``parsed:<dir>``, ``pdf_llm``,
+    or ``pymupdf_raw:<why the LLM step failed>``, so callers can see when they
+    got the degraded last-resort text instead of parsed markdown.
 
     Resolution order (Phase 1.5 of substrate-migration plan):
       1. Any ``parsed.<parser_id>/page.md`` from a local extractor (mineru,
@@ -262,7 +297,7 @@ def extract_text(paper_id: str) -> str:
             if md.exists():
                 text = md.read_text(encoding="utf-8", errors="replace")
                 if text.strip():
-                    return text
+                    return text, child.name
 
     pdf_path = rec.pdf_path
     if not pdf_path.exists():
@@ -274,13 +309,14 @@ def extract_text(paper_id: str) -> str:
 
         result = pdf_llm.extract(pdf_path)
         if len(result.parsed_markdown) >= 100:
-            return result.parsed_markdown
-        logger.warning("LLM fallback returned too little text for %s", paper_id)
-    except Exception as e:
-        logger.warning("LLM fallback failed for %s: %s", paper_id, e)
+            return result.parsed_markdown, "pdf_llm"
+        llm_failure = f"LLM extraction returned {len(result.parsed_markdown)} chars"
+    except Exception as e:  # any LLM-path failure degrades to raw text, reported in source
+        llm_failure = f"LLM extraction failed: {type(e).__name__}: {e}"
+    logger.warning("%s for %s; using raw PyMuPDF text", llm_failure, paper_id)
 
     # 3. PyMuPDF raw text
-    return _extract_with_pymupdf(pdf_path)
+    return _extract_with_pymupdf(pdf_path), f"pymupdf_raw ({llm_failure})"
 
 
 def _extract_with_pymupdf(pdf_path: Path) -> str:
@@ -297,8 +333,11 @@ def _extract_with_pymupdf(pdf_path: Path) -> str:
     return "\n\n".join(pages)
 
 
-def _try_scihub(doi: str, base_url: str, dest: Path) -> Optional[Path]:
-    """Try downloading from a single Sci-Hub mirror."""
+def _try_scihub(
+    doi: str, base_url: str, dest: Path, attempts: list[tuple[str, str]]
+) -> Optional[Path]:
+    """Try downloading from a single Sci-Hub mirror; record why it failed in ``attempts``."""
+    source = base_url.split("//")[-1]
     try:
         url = f"{base_url}/{doi}"
         req = urllib.request.Request(url, headers=_UA)
@@ -317,6 +356,7 @@ def _try_scihub(doi: str, base_url: str, dest: Path) -> Optional[Path]:
                 html,
             )
         if not match:
+            attempts.append((source, "no PDF link on page"))
             return None
 
         pdf_url = match.group(1)
@@ -333,26 +373,32 @@ def _try_scihub(doi: str, base_url: str, dest: Path) -> Optional[Path]:
         if dest.stat().st_size > 1000:
             return dest
         dest.unlink(missing_ok=True)
-
-    except Exception as e:
-        logger.warning("Sci-Hub %s failed for %s: %s", base_url, doi, e)
+        attempts.append((source, "PDF under 1 KB"))
+    except _NET_ERRORS as e:
+        attempts.append((source, str(e)))
 
     return None
 
 
-def _download_url(url: str, dest: Path) -> Optional[Path]:
-    """Download a URL to dest. Returns dest if successful."""
+def _download_url(url: str, dest: Path, attempts: list[tuple[str, str]]) -> Optional[Path]:
+    """Download a URL to dest. Returns dest if it served a PDF; else records why in ``attempts``.
+
+    Only network errors count as "this source failed". Local write errors
+    (disk full, permissions) propagate instead of reading as "no PDF here".
+    """
     try:
         req = urllib.request.Request(url, headers=_UA)
         with urllib.request.urlopen(req, timeout=60) as resp:
             content_type = resp.headers.get("Content-Type", "")
             if "pdf" not in content_type and "octet" not in content_type:
+                attempts.append((url, f"not a PDF ({content_type or 'no content-type'})"))
                 return None
             with open(dest, "wb") as f:
                 shutil.copyfileobj(resp, f)
         if dest.stat().st_size > 1000:
             return dest
         dest.unlink(missing_ok=True)
-    except Exception as e:
-        logger.warning("Download failed for %s: %s", url, e)
+        attempts.append((url, "PDF under 1 KB"))
+    except _NET_ERRORS as e:
+        attempts.append((url, str(e)))
     return None
