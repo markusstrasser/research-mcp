@@ -23,7 +23,7 @@ from research_mcp.europepmc import EuropePMC
 from research_mcp.alphaxiv import AlphaXiv
 from research_mcp.arxiv import get_arxiv_paper
 from research_mcp.pubmed import PubMed
-from research_mcp.papers import corpus_store, download_paper, download_url, extract_text
+from research_mcp.papers import IngestError, corpus_store, download_paper, download_url, extract_text
 from research_mcp.corpus.identity import parse_source_identifier
 from research_mcp.corpus.ingest import ingest_pdf, ingest_url
 from research_mcp.corpus.parse_health import parse_health_report
@@ -694,10 +694,13 @@ def create_mcp(
             # ingest into ~/Projects/corpus/ and return a store paper_id
             # (distinct from target_paper_id, which is the corpus row key).
             store_paper_id = None
-            if resolved_doi:
-                store_paper_id = download_paper(resolved_doi)
-            if not store_paper_id and url:
-                store_paper_id = download_url(url)
+            try:
+                if resolved_doi:
+                    store_paper_id = download_paper(resolved_doi)
+                if not store_paper_id and url:
+                    store_paper_id = download_url(url)
+            except IngestError as e:
+                return {"error": str(e)}
 
             if not store_paper_id:
                 return {"error": f"Could not download PDF for doi={resolved_doi} url={url}"}

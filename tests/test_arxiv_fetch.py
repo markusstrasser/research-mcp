@@ -33,3 +33,19 @@ def test_download_paper_tries_arxiv_pdf_first(monkeypatch):
     assert pid == "arxiv_paper_id"
     # the FIRST network attempt is the real arXiv PDF, before any Sci-Hub/doi.org fallback
     assert calls and calls[0] == "https://arxiv.org/pdf/2406.02373", calls
+
+
+def test_ingest_failure_is_not_reported_as_download_failure(monkeypatch, tmp_path):
+    """A downloaded PDF that fails ingest must raise with the real cause, not return None."""
+    import pytest
+
+    pdf = tmp_path / "x.pdf"
+    pdf.write_bytes(b"%PDF-1.4 " + b"x" * 2000)
+
+    def boom(*a, **k):
+        raise RuntimeError("parser 'marker-modal' needs `modal`")
+
+    monkeypatch.setattr(papers, "ingest_pdf", boom)
+    monkeypatch.setattr(papers, "corpus_store", lambda: None)
+    with pytest.raises(papers.IngestError, match="needs `modal`"):
+        papers._ingest(pdf, doi="10.48550/arXiv.2406.02373")

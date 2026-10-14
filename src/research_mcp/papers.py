@@ -104,7 +104,8 @@ def download_paper(doi: str) -> Optional[str]:
     """Download a paper by DOI and ingest into the canonical store.
 
     Returns the `paper_id` (e.g. ``doi_10_1234_test``) on success, ``None`` on
-    download failure. Cache-hit returns instantly without touching the network.
+    download failure; raises IngestError when the PDF downloaded but could not
+    be ingested. Cache-hit returns instantly without touching the network.
     """
     paper_id = ps.derive_paper_id(doi=doi)
 
@@ -184,7 +185,8 @@ def download_url(url: str, name: Optional[str] = None) -> Optional[str]:
     Auto-derives DOI/PMID from common preprint URLs. Falls back to a
     sha-prefix paper_id when the URL is opaque.
 
-    Returns the `paper_id` on success, ``None`` on download failure.
+    Returns the `paper_id` on success, ``None`` on download failure; raises
+    IngestError when the PDF downloaded but could not be ingested.
     """
     derived = _derive_id_from_url(url)
     # Fast path: if we can derive a paper_id from the URL alone and it's
@@ -218,8 +220,17 @@ def download_url(url: str, name: Optional[str] = None) -> Optional[str]:
         return _ingest(pdf_path, **derived)
 
 
-def _ingest(pdf_path: Path, **id_fields) -> Optional[str]:
-    """Hand a freshly-downloaded PDF to the canonical store. Returns paper_id."""
+class IngestError(RuntimeError):
+    """The PDF downloaded but could not be ingested (parser, dependency, store)."""
+
+
+def _ingest(pdf_path: Path, **id_fields) -> str:
+    """Hand a freshly-downloaded PDF to the canonical store. Returns paper_id.
+
+    Raises IngestError instead of returning None: callers treat None as a failed
+    download, which mislabelled every ingest failure (2026-10-14: a missing
+    `modal` dependency surfaced as "Could not download PDF" for three weeks).
+    """
     # ingest_pdf computes pdf_sha256 itself and derives the id from it when no
     # doi/pmid is supplied, so a stale pdf_sha kwarg is both unaccepted and
     # redundant — drop it.
@@ -230,8 +241,7 @@ def _ingest(pdf_path: Path, **id_fields) -> Optional[str]:
         )
         return meta["paper_id"]
     except Exception as e:
-        logger.warning("ingest_pdf failed for %s: %s", pdf_path.name, e)
-        return None
+        raise IngestError(f"downloaded {pdf_path.name} but ingest failed: {e}") from e
 
 
 def extract_text(paper_id: str) -> str:
