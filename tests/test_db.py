@@ -136,3 +136,33 @@ def test_search_sources(db):
 
     results = db.search_sources("example")
     assert len(results) == 0  # search is on title+content, not domain/url
+
+
+def test_migrations_rerun_on_existing_db(tmp_path):
+    PaperDB(tmp_path / "re.db")
+    PaperDB(tmp_path / "re.db")  # duplicate-column ALTERs are benign
+
+
+def test_migration_failure_other_than_duplicate_column_raises(tmp_path, monkeypatch):
+    import sqlite3
+
+    from research_mcp import db as db_mod
+
+    monkeypatch.setattr(
+        db_mod, "MIGRATIONS", db_mod.MIGRATIONS + ["ALTER TABLE no_such_table ADD COLUMN x TEXT"]
+    )
+    with pytest.raises(sqlite3.OperationalError, match="no_such_table"):
+        PaperDB(tmp_path / "bad.db")
+
+
+def test_updates_on_unknown_paper_raise(db):
+    from research_mcp.db import PaperNotInDBError
+
+    with pytest.raises(PaperNotInDBError):
+        db.update_paper_pdf("missing", "/x.pdf", "text")
+    with pytest.raises(PaperNotInDBError):
+        db.update_paper_quality("missing", "{}")
+    db.upsert_paper({"paper_id": "p", "title": "T"})
+    db.update_paper_pdf("p", "/x.pdf", "text")
+    db.update_paper_quality("p", '{"a": 1}')
+    assert db.get_paper("p")["full_text"] == "text"

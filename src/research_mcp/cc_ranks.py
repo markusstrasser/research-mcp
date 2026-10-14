@@ -100,11 +100,9 @@ def lookup_domain(domain_or_url: str) -> dict | None:
     domain = registered_domain(domain_or_url)
     if domain is None:
         return None
-    try:
-        import duckdb  # lazy import — optional dep
-    except ImportError:
-        log.warning("duckdb not installed; cc_ranks lookup unavailable")
-        return None
+    # duckdb is a declared runtime dependency: an ImportError means a broken
+    # install and must surface, not masquerade as "cache missing" (None).
+    import duckdb  # lazy import — heavy module
     rev = _reverse(domain)
     con = duckdb.connect(":memory:")
     try:

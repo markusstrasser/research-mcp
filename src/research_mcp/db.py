@@ -49,6 +49,10 @@ MIGRATIONS = [
 ]
 
 
+class PaperNotInDBError(LookupError):
+    """An UPDATE targeted a paper_id with no row, so nothing was stored."""
+
+
 class PaperDB:
     def __init__(self, db_path: Path, check_same_thread: bool = True):
         self.db_path = db_path
@@ -65,8 +69,11 @@ class PaperDB:
         for sql in MIGRATIONS:
             try:
                 self.conn.execute(sql)
-            except sqlite3.OperationalError:
-                pass  # column already exists
+            except sqlite3.OperationalError as exc:
+                # Only an already-applied ADD COLUMN is benign. A lock, read-only
+                # file or SQL error must fail init: queries need these columns.
+                if "duplicate column name" not in str(exc).lower():
+                    raise
 
     def execute(self, sql: str, params=()) -> sqlite3.Cursor:
         return self.conn.execute(sql, params)
@@ -141,18 +148,26 @@ class PaperDB:
         return d
 
     def update_paper_pdf(self, paper_id: str, pdf_path: str, full_text: str) -> None:
-        self.conn.execute(
+        cur = self.conn.execute(
             "UPDATE papers SET pdf_path = ?, full_text = ? WHERE paper_id = ?",
             (pdf_path, full_text, paper_id),
         )
         self.conn.commit()
+        if cur.rowcount == 0:
+            raise PaperNotInDBError(
+                f"paper {paper_id!r} is not in the papers table; PDF text was not stored"
+            )
 
     def update_paper_quality(self, paper_id: str, quality_json: str) -> None:
-        self.conn.execute(
+        cur = self.conn.execute(
             "UPDATE papers SET quality_json = ? WHERE paper_id = ?",
             (quality_json, paper_id),
         )
         self.conn.commit()
+        if cur.rowcount == 0:
+            raise PaperNotInDBError(
+                f"paper {paper_id!r} is not in the papers table; quality was not stored"
+            )
 
     def get_paper_quality(self, paper_id: str) -> dict | None:
         row = self.conn.execute(

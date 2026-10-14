@@ -28,7 +28,7 @@ from typing import Any, Optional
 from . import store as ps
 from .store import CorpusStore
 from .extract import ExtractResult
-from .ingest import _has_any_parsed, _initial_metadata, _write_parsed
+from .ingest import _has_active_parse, _initial_metadata, _write_parsed
 
 
 # ---------------------------------------------------------------------------
@@ -40,8 +40,15 @@ def _enumerate_inputs(
     dir_path: Optional[Path] = None,
     list_file: Optional[Path] = None,
     glob_pattern: str = "*.pdf",
-) -> list[Path]:
+) -> tuple[list[Path], list[dict[str, str]]]:
+    """Return (unique PDF paths, rejected explicit inputs).
+
+    Paths named explicitly in ``--list`` that are missing or not PDFs are
+    returned as rejections so the batch reports them as errors instead of
+    silently shrinking the input count.
+    """
     paths: list[Path] = []
+    rejected: list[dict[str, str]] = []
     if dir_path is not None:
         if not dir_path.is_dir():
             raise SystemExit(f"--dir not a directory: {dir_path}")
@@ -53,14 +60,20 @@ def _enumerate_inputs(
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
-            paths.append(Path(line).expanduser().resolve())
+            path = Path(line).expanduser().resolve()
+            if not path.is_file():
+                rejected.append({"pdf": str(path), "error": "input not found"})
+            elif path.suffix.lower() != ".pdf":
+                rejected.append({"pdf": str(path), "error": "input is not a .pdf"})
+            else:
+                paths.append(path)
     seen: set[Path] = set()
     unique: list[Path] = []
     for p in paths:
         if p not in seen and p.exists() and p.suffix.lower() == ".pdf":
             seen.add(p)
             unique.append(p)
-    return unique
+    return unique, rejected
 
 
 def _resolve_paper_id_and_skip(
@@ -73,10 +86,9 @@ def _resolve_paper_id_and_skip(
     """Returns (paper_id, pdf_sha, already_ingested)."""
     pdf_sha = ps.sha256_file(pdf_path)
     paper_id = store.derive_paper_id(doi=doi, pmid=pmid, pdf_sha=pdf_sha)
-    p_path = store.paper_path(paper_id)
     if store.exists(paper_id):
         existing = store.get(paper_id)
-        if existing.metadata.get("pdf_sha256") == pdf_sha and _has_any_parsed(p_path):
+        if existing.metadata.get("pdf_sha256") == pdf_sha and _has_active_parse(existing):
             return paper_id, pdf_sha, True
     return paper_id, pdf_sha, False
 
@@ -161,6 +173,10 @@ def batch_ingest(
             "ok": True, "processed": [],
             "skipped_already_done": skipped_already_done,
             "errors": [],
+            "counts": {
+                "input": len(inputs), "skipped": len(skipped_already_done),
+                "processed": 0, "errors": 0,
+            },
         }
 
     processed: list[dict] = []
@@ -171,9 +187,16 @@ def batch_ingest(
         from .extract.pdf_marker_modal import extract_batch_remote
 
         pdf_bytes_iter = (p.read_bytes() for (p, _, _) in candidates)
+        reported: set[int] = set()
         for idx, result in extract_batch_remote(
             pdf_bytes_iter, parser_config=parser_config, max_parallel=max_parallel,
         ):
+            if not 0 <= idx < len(candidates):
+                # No input_index (a raised remote call): the failing PDF is
+                # unknown here; the completeness check below names it.
+                errors.append({"pdf": None, "error": repr(result)})
+                continue
+            reported.add(idx)
             pdf, paper_id, pdf_sha = candidates[idx]
             try:
                 if isinstance(result, Exception):
@@ -238,6 +261,9 @@ def batch_ingest(
             except Exception as exc:  # noqa: BLE001
                 errors.append({"pdf": str(pdf), "error": repr(exc)})
                 print(f"  ✗ {pdf.name}: {exc}", file=sys.stderr)
+        for idx, (pdf, _, _) in enumerate(candidates):
+            if idx not in reported:
+                errors.append({"pdf": str(pdf), "error": "no result returned from Modal"})
     else:
         # Local sequential fallback for non-modal parsers.
         from .extract import extract as run_extract
@@ -305,11 +331,13 @@ def add_cli(subparsers: argparse._SubParsersAction) -> None:
 
 
 def _cmd_batch(args: argparse.Namespace) -> int:
-    inputs = _enumerate_inputs(
+    inputs, rejected = _enumerate_inputs(
         dir_path=Path(args.dir).expanduser().resolve() if args.dir else None,
         list_file=Path(args.list_file).expanduser().resolve() if args.list_file else None,
         glob_pattern=args.glob,
     )
+    for r in rejected:
+        print(f"  ✗ {r['pdf']}: {r['error']}", file=sys.stderr)
     if not inputs:
         print("no PDFs to ingest", file=sys.stderr)
         return 1
@@ -326,6 +354,12 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         source_type=args.source_type,
         max_parallel=args.max_parallel,
     )
+    if rejected:
+        report["errors"] = rejected + report["errors"]
+        report["ok"] = False
+        counts = report["counts"]
+        counts["input"] += len(rejected)
+        counts["errors"] = len(report["errors"])
 
     if args.json:
         print(json.dumps(report, indent=2, default=str))

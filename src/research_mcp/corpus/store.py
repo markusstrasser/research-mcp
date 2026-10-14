@@ -58,6 +58,16 @@ class PaperNotFoundError(PaperStoreError):
     """get() called for an unknown paper_id."""
 
 
+class ParseIntegrityError(PaperStoreError):
+    """The pinned parse is missing or damaged on disk.
+
+    ``metadata['parsed_sha256']`` names a parse that no ``parsed.<parser_id>/``
+    carries, or the pinned dir has no ``page.md``. Reading another parse in its
+    place could serve an archived or obsolete revision as the current text, so
+    readers fail loud instead.
+    """
+
+
 class PathTraversalError(PaperStoreError):
     """A paper_id / sub-path resolved outside the corpus root.
 
@@ -193,7 +203,11 @@ class CorpusStore:
 
     def iter_papers(self) -> Iterator[str]:
         if not self.root.is_dir():
-            return
+            # The root existed at construction; it vanishing (unmounted volume,
+            # deleted dir) is a storage failure, not an empty corpus.
+            raise FileNotFoundError(
+                f"corpus root does not exist or is not a directory: {self.root}"
+            )
         for entry in sorted(self.root.iterdir()):
             if entry.is_dir() and (entry / "metadata.json").exists():
                 yield entry.name
@@ -232,6 +246,10 @@ class CorpusStore:
                 "use ingest's idempotency path instead"
             )
 
+        # Resolve the active parse before touching anything: a damaged pin
+        # (ParseIntegrityError) must abort the revision with the store intact.
+        active_parse = rec.parsed_dir_active()
+
         # Stage the new PDF FIRST (copy to a temp file in the same dir → same
         # filesystem, so the final install is an atomic rename). Pre-fix the old
         # paper.pdf was moved to the archive BEFORE copying the new one in; a
@@ -249,7 +267,6 @@ class CorpusStore:
         shutil.move(str(rec.pdf_path), str(archived_pdf))
 
         archived_parsed = None
-        active_parse = rec.parsed_dir_active()
         if active_parse is not None:
             archived_parsed = rec.path / f"parsed.{prior_parser_id}.{prior_pdf_sha[:8]}"
             shutil.move(str(active_parse), str(archived_parsed))
@@ -387,30 +404,52 @@ class PaperRecord:
 
     def parsed_dir_active(self) -> Path | None:
         """The active parse dir: the ``parsed.<parser_id>/`` whose
-        ``parsed.sha256`` matches ``metadata['parsed_sha256']`` (else the
-        lexicographically-last, else ``None``).
+        ``parsed.sha256`` matches ``metadata['parsed_sha256']``.
 
         Parses are immutable and parser-addressed (``ingest._write_parsed``);
-        the active one is pinned by ``metadata['parsed_sha256']``.
+        the active one is pinned by ``metadata['parsed_sha256']``. No pin means
+        no active parse (``None``): revisions archive the old parse as
+        ``parsed.<parser_id>.<sha8>/`` and drop the pin, so any unpinned dir may
+        be obsolete. A pin that matches no dir raises
+        :class:`ParseIntegrityError` instead of guessing another parse.
         """
         want = (self.metadata or {}).get("parsed_sha256")
-        dirs = self.parsed_dirs()
-        if want:
-            for d in dirs:
-                sha = d / "parsed.sha256"
-                if sha.exists() and sha.read_text().strip() == want:
-                    return d
-        return dirs[-1] if dirs else None
+        if not want:
+            return None
+        for d in self.parsed_dirs():
+            sha = d / "parsed.sha256"
+            if sha.exists() and sha.read_text().strip() == want:
+                return d
+        raise ParseIntegrityError(
+            f"{self.paper_id}: metadata pins parsed_sha256={want[:16]} but no "
+            f"parsed.*/ dir carries it"
+        )
+
+    def unpinned_parse_dirs(self) -> list[Path]:
+        """Parse dirs on disk that are not the active parse (archived revisions,
+        superseded parsers, or parses whose pin was never written)."""
+        try:
+            active = self.parsed_dir_active()
+        except ParseIntegrityError:
+            active = None
+        return [d for d in self.parsed_dirs() if d != active]
 
     def parsed_markdown_path(self) -> Path | None:
         """The active parsed markdown (``parsed.<parser_id>/page.md``), or
         ``None`` if unparsed. The sole entry point for reading parsed text —
-        consumers MUST use this, never a hand-built path."""
+        consumers MUST use this, never a hand-built path.
+
+        Raises :class:`ParseIntegrityError` when the pinned parse is missing or
+        has no ``page.md`` — a damaged parse is not the same as no parse."""
         d = self.parsed_dir_active()
         if d is None:
             return None
         md = d / "page.md"
-        return md if md.exists() else None
+        if not md.exists():
+            raise ParseIntegrityError(
+                f"{self.paper_id}: pinned parse {d.name} has no page.md"
+            )
+        return md
 
 
 # ---------------------------------------------------------------------------

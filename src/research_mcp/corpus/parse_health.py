@@ -107,17 +107,29 @@ def parse_state(record: store.PaperRecord) -> dict[str, Any]:
 
     Returns ``{source_id, parsed: bool, parser: str|None, chars: int,
     flags: list[str]}``. ``flags`` is ``["empty_or_tiny"]`` for a parsed source
-    whose ``page.md`` is below the floor, else empty. An unparsed source has
-    ``parsed=False`` and no flags (being unparsed is a state, not a defect).
+    whose ``page.md`` is below the floor, else empty. An unparsed source with no
+    parse dirs has no flags (being unparsed is a state, not a defect). A source
+    whose pinned parse is missing/damaged is flagged ``parse_integrity``; an
+    unparsed source that still has parse dirs on disk (archived or never
+    pinned) is flagged ``unpinned_parse``.
     """
-    md_path = record.parsed_markdown_path()
+    try:
+        md_path = record.parsed_markdown_path()
+    except store.ParseIntegrityError:
+        return {
+            "source_id": record.paper_id,
+            "parsed": False,
+            "parser": None,
+            "chars": 0,
+            "flags": ["parse_integrity"],
+        }
     if md_path is None:
         return {
             "source_id": record.paper_id,
             "parsed": False,
             "parser": None,
             "chars": 0,
-            "flags": [],
+            "flags": ["unpinned_parse"] if record.parsed_dirs() else [],
         }
     active = record.parsed_dir_active()
     parser = active.name.removeprefix("parsed.") if active is not None else None

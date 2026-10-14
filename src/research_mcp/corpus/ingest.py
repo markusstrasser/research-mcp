@@ -76,7 +76,7 @@ def ingest_pdf(
     if store.exists(paper_id):
         existing = store.get(paper_id)
         existing_pdf_sha = existing.metadata.get("pdf_sha256")
-        if existing_pdf_sha == pdf_sha and _has_any_parsed(p_path):
+        if existing_pdf_sha == pdf_sha and _has_active_parse(existing):
             print(f"  ✓ {paper_id} already ingested (pdf_sha256 match) — no-op")
             return existing.metadata
         if existing_pdf_sha and existing_pdf_sha != pdf_sha:
@@ -242,7 +242,7 @@ def ingest_jats(
     if store.exists(paper_id):
         existing = store.get(paper_id)
         existing_hash = existing.metadata.get("content_hash")
-        if existing_hash == content_hash and _has_any_parsed(p_path):
+        if existing_hash == content_hash and _has_active_parse(existing):
             print(f"  ✓ {paper_id} already ingested (jats content_hash match) — no-op")
             return existing.metadata
         # A legacy row may have NO content_hash. We then can't confirm the
@@ -470,13 +470,18 @@ def _write_parsed(p_path: Path, result: ExtractResult, *, source: str) -> Path:
     return parsed_dir
 
 
-def _has_any_parsed(p_path: Path) -> bool:
-    """True if any parsed.<parser_id>/ exists with a valid parsed.sha256."""
-    for child in p_path.iterdir():
-        if child.is_dir() and child.name.startswith("parsed."):
-            if (child / "parsed.sha256").exists():
-                return True
-    return False
+def _has_active_parse(rec: ps.PaperRecord) -> bool:
+    """True if the record's pinned parse is present and readable.
+
+    Any-parse-dir-on-disk is the wrong test: a revision leaves the old parse
+    archived as ``parsed.<parser_id>.<sha8>/`` with no pin, and treating that
+    as "already parsed" made re-ingest of the new bytes a silent no-op. A
+    damaged pin also returns False so the re-ingest re-parses and repins.
+    """
+    try:
+        return rec.parsed_markdown_path() is not None
+    except ps.ParseIntegrityError:
+        return False
 
 
 def _archive_nonpdf_revision(rec, *, new_content_hash: str) -> None:
@@ -485,6 +490,8 @@ def _archive_nonpdf_revision(rec, *, new_content_hash: str) -> None:
     prior_content_hash = rec.metadata.get("content_hash")
     prior_parsed_sha = rec.metadata.get("parsed_sha256")
     prior_parser_id = (rec.metadata.get("parser", {}) or {}).get("parser_id", "unknown")
+    # Resolve before moving anything: a damaged pin must abort with the store intact.
+    active_parse = rec.parsed_dir_active()
 
     archived_pdf = None
     if rec.pdf_path.exists():
@@ -494,7 +501,6 @@ def _archive_nonpdf_revision(rec, *, new_content_hash: str) -> None:
         shutil.move(str(rec.pdf_path), str(archived_pdf))
 
     archived_parsed = None
-    active_parse = rec.parsed_dir_active()
     if active_parse is not None:
         suffix = (prior_content_hash or prior_pdf_sha or "unknown")[:8]
         archived_parsed = rec.path / f"parsed.{prior_parser_id}.{suffix}"
@@ -639,7 +645,7 @@ def _ingest_html_bytes(
     # rewrite. PDF/JATS had this; HTML did not, so every re-fetch rewrote.
     if store.exists(source_id):
         existing = store.get(source_id)
-        if existing.metadata.get("content_hash") == content_hash and _has_any_parsed(p_path):
+        if existing.metadata.get("content_hash") == content_hash and _has_active_parse(existing):
             print(f"  ✓ {source_id} already ingested (content_hash match) — no-op")
             return existing.metadata
 

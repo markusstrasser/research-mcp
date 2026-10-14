@@ -11,7 +11,12 @@ from fastmcp import Client
 from research_mcp.corpus import parse_health
 from research_mcp.corpus.identity import derive_source_id, parse_source_identifier
 from research_mcp.corpus.ingest import ingest_pdf
-from research_mcp.corpus.store import CorpusStore, PaperStoreError, PathTraversalError
+from research_mcp.corpus.store import (
+    CorpusStore,
+    PaperStoreError,
+    PathTraversalError,
+    compute_parsed_sha,
+)
 from research_mcp.server import create_mcp
 
 
@@ -61,6 +66,9 @@ def test_store_counts_and_parse_health(store: CorpusStore, tiny_pdf: Path) -> No
     parsed = store.paper_path(meta["paper_id"]) / "parsed.test@1"
     parsed.mkdir()
     (parsed / "page.md").write_text("# Title\n\n" + "body " * 150)
+    sha = compute_parsed_sha(parsed)
+    (parsed / "parsed.sha256").write_text(sha + "\n")
+    store.update_metadata(meta["paper_id"], parsed_sha256=sha)
 
     report = parse_health.parse_health_report(store)
     assert report["sources_total"] == 1
