@@ -34,8 +34,9 @@ def test_check_retraction_detects_title_marker():
         )
     )
 
-    retracted, detail = check_retraction(doi)
+    retracted, detail, status = check_retraction(doi)
     assert retracted is True
+    assert status == "complete"
     assert "Title marked as retracted" in detail
 
 

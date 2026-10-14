@@ -15,6 +15,7 @@ import logging
 import re
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
+from typing import NamedTuple
 
 import httpx
 
@@ -79,12 +80,38 @@ _ASSOCIATION_HINTS = (
 
 # -- Dataclass ----------------------------------------------------------------
 
+class QualityLookupError(Exception):
+    """An upstream lookup failed (transport, non-200, unparseable body).
+
+    Distinct from a clean negative: callers must record it as a failed check,
+    never as "nothing found".
+    """
+
+
+class RetractionResult(NamedTuple):
+    """Outcome of check_retraction.
+
+    retracted: True / False / None (None = could not be determined).
+    status: "complete" | "failed: <reason>" | "unavailable: <reason>".
+      complete    — sources answered; `retracted` is a real verdict.
+      failed      — a lookup errored; a False here would be a lie, so None.
+      unavailable — no source covers this DOI (not in Crossref, no PMID).
+    """
+
+    retracted: bool | None
+    detail: str
+    status: str
+
+
 @dataclass
 class PaperQuality:
     paper_id: str
     # Hard vetoes (binary, high-precision)
-    retracted: bool = False
+    # retracted is None when the check did not run or could not be completed;
+    # read retraction_check for why. Only False means "checked, not retracted".
+    retracted: bool | None = None
     retraction_detail: str = ""
+    retraction_check: str = "not_run"  # complete | failed: … | unavailable: … | not_run: …
     is_candidate_gene: bool = False
     organism: str = "unknown"
     is_case_report_only: bool = False
@@ -113,6 +140,12 @@ class PaperQuality:
     veto_reasons: list[str] = field(default_factory=list)
     # Missingness tracking
     missing_fields: list[str] = field(default_factory=list)
+    # Checks that were attempted but whose lookup failed ("<check>: <reason>").
+    # Non-empty = degraded card: the corresponding fields are unknown, not negative.
+    check_failures: list[str] = field(default_factory=list)
+    # Where study features came from: "heuristic" or "heuristic+gemini".
+    feature_source: str = ""
+    feature_enrichment_error: str = ""  # why Gemini enrichment did not apply
     # Metadata
     assessed_at: str = ""
     checks_run: list[str] = field(default_factory=list)
@@ -130,9 +163,12 @@ class PaperQuality:
 def resolve_doi_metadata(doi: str) -> dict:
     """Resolve a DOI to paper metadata via CrossRef, fallback to Semantic Scholar.
 
-    Returns {doi, title, journal, year, authors, status}.
+    Returns {doi, title, journal, year, authors, status}. status is
+    "resolved", "not_found" (both sources answered 404) or "error" (a lookup
+    failed, so absence is unproven); on "error" the `error` key says why.
     """
     result = {"doi": doi, "title": "", "journal": "", "year": None, "authors": [], "status": "error"}
+    errors: list[str] = []
 
     # --- CrossRef ---
     try:
@@ -142,7 +178,7 @@ def resolve_doi_metadata(doi: str) -> dict:
             timeout=_TIMEOUT,
         )
         if r.status_code == 200:
-            msg = r.json().get("message", {})
+            msg = _json_dict(r, "CrossRef", key="message")
             result["title"] = (msg.get("title") or [""])[0]
             result["journal"] = (msg.get("container-title") or [""])[0]
             issued = ((msg.get("issued") or {}).get("date-parts") or [[None]])[0]
@@ -156,9 +192,11 @@ def resolve_doi_metadata(doi: str) -> dict:
         elif r.status_code == 404:
             log.info("CrossRef 404 for %s, trying S2", doi)
         else:
-            log.warning("CrossRef HTTP %d for %s", r.status_code, doi)
+            errors.append(f"CrossRef HTTP {r.status_code}")
     except httpx.HTTPError as e:
-        log.warning("CrossRef failed for %s: %s", doi, e)
+        errors.append(f"CrossRef request error: {type(e).__name__}: {e}")
+    except QualityLookupError as e:
+        errors.append(str(e))
 
     # --- Semantic Scholar fallback ---
     try:
@@ -169,30 +207,113 @@ def resolve_doi_metadata(doi: str) -> dict:
             timeout=_TIMEOUT,
         )
         if r.status_code == 200:
-            data = r.json()
+            data = _json_dict(r, "S2")
             result["title"] = data.get("title", "")
             result["journal"] = data.get("venue", "")
             result["year"] = data.get("year")
             result["authors"] = [a.get("name", "") for a in (data.get("authors") or [])]
             result["status"] = "resolved"
             return result
+        elif r.status_code != 404:
+            errors.append(f"S2 HTTP {r.status_code}")
     except httpx.HTTPError as e:
-        log.warning("S2 fallback failed for %s: %s", doi, e)
+        errors.append(f"S2 request error: {type(e).__name__}: {e}")
+    except QualityLookupError as e:
+        errors.append(str(e))
 
-    result["status"] = "not_found"
+    if errors:
+        log.warning("DOI resolution failed for %s: %s", doi, "; ".join(errors))
+        result["status"] = "error"
+        result["error"] = "; ".join(errors)
+    else:
+        result["status"] = "not_found"
     return result
+
+
+def _json_dict(r: httpx.Response, source: str, key: str | None = None) -> dict:
+    """Parse a JSON object body (optionally its `key` member) or raise QualityLookupError."""
+    try:
+        payload = r.json()
+    except ValueError as e:
+        raise QualityLookupError(f"{source} returned invalid JSON: {e}") from e
+    if key is not None:
+        payload = payload.get(key) if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        what = f"'{key}' object" if key else "JSON object"
+        raise QualityLookupError(f"{source} response has no {what}")
+    return payload
 
 
 # -- Mechanical checks --------------------------------------------------------
 
-def check_retraction(doi: str, pmid: str | None = None) -> tuple[bool, str]:
-    """Check Crossref + PubMed for retraction status. Returns (is_retracted, detail).
+def _crossref_retraction_marker(data: dict) -> str | None:
+    """Return a retraction detail if the Crossref record carries a marker."""
+    # Check update-to with type "retraction"
+    for update in data.get("update-to") or []:
+        if update.get("type") == "retraction":
+            return f"Retraction via update-to: {update.get('label', 'retracted')}"
 
-    Tries Crossref first (structured retraction metadata). Falls back to PubMed
-    if Crossref doesn't have the DOI or misses the retraction.
+    # Check updated-by with type "retraction" or source "retraction-watch"
+    for update in data.get("updated-by") or []:
+        if update.get("type") == "retraction" or update.get("source") == "retraction-watch":
+            return f"Retraction via updated-by: {update.get('label', 'retracted')} (DOI: {update.get('DOI', '?')})"
+
+    # Check relation.is-retracted-by
+    retracted_by = (data.get("relation") or {}).get("is-retracted-by") or []
+    if retracted_by:
+        ids = [rb.get("id", "?") for rb in retracted_by]
+        return f"Retracted by: {', '.join(ids)}"
+
+    titles = data.get("title") or []
+    if isinstance(titles, str):
+        titles = [titles]
+    title_text = " ".join(t for t in titles if isinstance(t, str)).lower()
+    if data.get("subtype") != "retraction":
+        if any(marker in title_text for marker in _RETRACTED_TITLE_MARKERS):
+            return "Title marked as retracted"
+    return None
+
+
+def _openalex_pmid(doi: str) -> str | None:
+    """Resolve a DOI to a PMID via OpenAlex. None = OpenAlex has no PMID.
+
+    Raises QualityLookupError when the lookup itself failed.
     """
+    try:
+        oa = httpx.get(
+            f"https://api.openalex.org/works/doi:{doi}",
+            headers={"User-Agent": _UA},
+            timeout=_TIMEOUT,
+        )
+    except httpx.HTTPError as e:
+        raise QualityLookupError(f"OpenAlex PMID lookup error: {type(e).__name__}: {e}") from e
+    if oa.status_code == 404:
+        return None
+    if oa.status_code != 200:
+        raise QualityLookupError(f"OpenAlex PMID lookup HTTP {oa.status_code}")
+    ids = _json_dict(oa, "OpenAlex").get("ids") or {}
+    pmid_url = ids.get("pmid") if isinstance(ids, dict) else None
+    if not pmid_url:
+        return None
+    return str(pmid_url).rstrip("/").split("/")[-1] or None
+
+
+def check_retraction(doi: str, pmid: str | None = None) -> RetractionResult:
+    """Check Crossref + PubMed for retraction status.
+
+    Tries Crossref first (structured retraction metadata, incl. Retraction
+    Watch). Falls back to PubMed (PMID given, or resolved via OpenAlex).
+
+    A positive from any source is definitive. `retracted=False` is returned
+    only when every lookup in the chain answered; if any lookup failed, the
+    result is `retracted=None` with status "failed: <reason>" — a failed
+    lookup is never reported as "not retracted".
+    """
+    failures: list[str] = []
+    crossref_clean = False
+    crossref_404 = False
+
     # --- Crossref ---
-    crossref_miss = False
     try:
         r = httpx.get(
             f"https://api.crossref.org/works/{doi}",
@@ -200,74 +321,67 @@ def check_retraction(doi: str, pmid: str | None = None) -> tuple[bool, str]:
             timeout=_TIMEOUT,
         )
     except httpx.HTTPError as e:
-        log.warning("Crossref request failed for %s: %s", doi, e)
-        crossref_miss = True
+        failures.append(f"Crossref request error: {type(e).__name__}: {e}")
         r = None
 
-    if r and r.status_code == 200:
-        try:
-            data = r.json()["message"]
-        except (KeyError, ValueError):
-            data = {}
+    if r is not None:
+        if r.status_code == 200:
+            try:
+                data = _json_dict(r, "Crossref", key="message")
+            except QualityLookupError as e:
+                failures.append(str(e))
+            else:
+                hit = _crossref_retraction_marker(data)
+                if hit:
+                    return RetractionResult(True, hit, "complete")
+                crossref_clean = True
+        elif r.status_code == 404:
+            crossref_404 = True
+        else:
+            failures.append(f"Crossref HTTP {r.status_code}")
 
-        # Check update-to with type "retraction"
-        for update in data.get("update-to", []):
-            if update.get("type") == "retraction":
-                return True, f"Retraction via update-to: {update.get('label', 'retracted')}"
-
-        # Check updated-by with type "retraction" or source "retraction-watch"
-        for update in data.get("updated-by", []):
-            if update.get("type") == "retraction" or update.get("source") == "retraction-watch":
-                return True, f"Retraction via updated-by: {update.get('label', 'retracted')} (DOI: {update.get('DOI', '?')})"
-
-        # Check relation.is-retracted-by
-        retracted_by = data.get("relation", {}).get("is-retracted-by", [])
-        if retracted_by:
-            ids = [rb.get("id", "?") for rb in retracted_by]
-            return True, f"Retracted by: {', '.join(ids)}"
-
-        titles = data.get("title") or []
-        if isinstance(titles, str):
-            titles = [titles]
-        title_text = " ".join(t for t in titles if isinstance(t, str)).lower()
-        if data.get("subtype") != "retraction":
-            if any(marker in title_text for marker in _RETRACTED_TITLE_MARKERS):
-                return True, "Title marked as retracted"
-
-    elif r and r.status_code == 404:
-        crossref_miss = True
-
-    # --- PubMed fallback (if Crossref missed or no retraction found) ---
+    # --- PMID resolution (skipped when Crossref has never heard of the DOI) ---
     resolved_pmid = pmid
-    if not resolved_pmid and not crossref_miss:
-        # Try OpenAlex for PMID
+    if not resolved_pmid and not crossref_404:
         try:
-            oa = httpx.get(
-                f"https://api.openalex.org/works/doi:{doi}",
-                headers={"User-Agent": _UA},
-                timeout=_TIMEOUT,
-            )
-            if oa.status_code == 200:
-                ids = oa.json().get("ids", {})
-                pmid_url = ids.get("pmid", "")
-                if pmid_url:
-                    resolved_pmid = pmid_url.split("/")[-1]
-        except Exception:
-            pass
+            resolved_pmid = _openalex_pmid(doi)
+        except QualityLookupError as e:
+            failures.append(str(e))
 
+    # --- PubMed ---
+    pubmed_clean = False
     if resolved_pmid:
-        retracted, detail = _check_pubmed_retraction(resolved_pmid)
-        if retracted:
-            return True, detail
+        pm_retracted, pm_detail = _check_pubmed_retraction(resolved_pmid)
+        if pm_retracted is True:
+            return RetractionResult(True, pm_detail, "complete")
+        if pm_retracted is None:
+            failures.append(pm_detail)
+        else:
+            pubmed_clean = True
 
-    if crossref_miss and not resolved_pmid:
-        return False, "DOI not in Crossref, no PMID for PubMed fallback"
+    if failures:
+        clean = [name for name, ok in (("Crossref", crossref_clean), ("PubMed", pubmed_clean)) if ok]
+        reason = "; ".join(failures)
+        if clean:
+            reason += f" ({' and '.join(clean)} showed no retraction)"
+        log.warning("Retraction check incomplete for %s: %s", doi, reason)
+        return RetractionResult(None, f"Retraction status unknown: {reason}", f"failed: {reason}")
 
-    return False, ""
+    if crossref_404 and not resolved_pmid:
+        reason = "DOI not in Crossref, no PMID for PubMed fallback"
+        return RetractionResult(None, reason, f"unavailable: {reason}")
+
+    if crossref_404:
+        return RetractionResult(False, f"DOI not in Crossref; PubMed shows no retraction (PMID:{resolved_pmid})", "complete")
+    return RetractionResult(False, "", "complete")
 
 
-def _check_pubmed_retraction(pmid: str) -> tuple[bool, str]:
-    """Check PubMed for retraction markers via E-utilities."""
+def _check_pubmed_retraction(pmid: str) -> tuple[bool | None, str]:
+    """Check PubMed for retraction markers via E-utilities.
+
+    Returns (True, detail) on a marker, (False, "") when the record was read and
+    has none, and (None, reason) when the lookup failed.
+    """
     try:
         r = httpx.get(
             "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
@@ -276,11 +390,10 @@ def _check_pubmed_retraction(pmid: str) -> tuple[bool, str]:
             timeout=_TIMEOUT,
         )
     except httpx.HTTPError as e:
-        log.warning("PubMed request failed for PMID %s: %s", pmid, e)
-        return False, ""
+        return None, f"PubMed request error for PMID {pmid}: {type(e).__name__}: {e}"
 
     if r.status_code != 200:
-        return False, ""
+        return None, f"PubMed HTTP {r.status_code} for PMID {pmid}"
 
     xml = r.text
     # PubMed marks retractions in PublicationType
@@ -292,11 +405,20 @@ def _check_pubmed_retraction(pmid: str) -> tuple[bool, str]:
     if "RetractionOf" in xml:
         return True, f"PubMed: This is a retraction notice (PMID:{pmid})"
 
+    # efetch answers 200 with an empty set / <ERROR> for unknown PMIDs: no
+    # article record read means no evidence either way.
+    if "<PubmedArticle" not in xml and "<PubmedBookArticle" not in xml:
+        return None, f"PubMed returned no article record for PMID {pmid}"
+
     return False, ""
 
 
 def check_funding(doi: str) -> tuple[str, list[str]]:
-    """Check OpenAlex for funding sources. Returns (classification, funder_names)."""
+    """Check OpenAlex for funding sources. Returns (classification, funder_names).
+
+    ("unknown", []) means OpenAlex answered with no funder metadata (or does
+    not know the DOI). Raises QualityLookupError when the lookup failed.
+    """
     try:
         r = httpx.get(
             f"https://api.openalex.org/works/doi:{doi}",
@@ -304,29 +426,27 @@ def check_funding(doi: str) -> tuple[str, list[str]]:
             timeout=_TIMEOUT,
         )
     except httpx.HTTPError as e:
-        log.warning("OpenAlex request failed for %s: %s", doi, e)
-        return "unknown", []
+        raise QualityLookupError(f"OpenAlex request error: {type(e).__name__}: {e}") from e
 
+    if r.status_code == 404:
+        return "unknown", []
     if r.status_code != 200:
-        return "unknown", []
+        raise QualityLookupError(f"OpenAlex HTTP {r.status_code}")
 
-    try:
-        data = r.json()
-    except ValueError:
-        return "unknown", []
+    data = _json_dict(r, "OpenAlex")
 
     # OpenAlex has both top-level "funders" and nested "grants[].funder"
     funder_names = []
 
     # Top-level funders (most common)
-    for f in data.get("funders", []):
+    for f in data.get("funders") or []:
         name = f.get("display_name", "")
         if name:
             funder_names.append(name)
 
     # Nested grants (fallback)
     if not funder_names:
-        for g in data.get("grants", []):
+        for g in data.get("grants") or []:
             name = g.get("funder_display_name") or ""
             if not name:
                 funder_obj = g.get("funder", {})
@@ -551,17 +671,30 @@ def extract_quality_features(text: str) -> dict:
     Deterministic heuristics run first so the card still exists without model
     access. Gemini enrichment is optional and only overwrites fields when it
     returns something more specific than the heuristic baseline.
+
+    The returned dict carries `feature_source` ("heuristic" or
+    "heuristic+gemini") and, when enrichment was attempted but did not apply,
+    `feature_enrichment_error` — so a heuristic-only card is never mistaken
+    for a model-enriched one.
     """
     heuristics = _heuristic_quality_features(text)
+    heuristics["feature_source"] = "heuristic"
 
     # Skip model enrichment entirely if there is too little text.
     if not text.strip():
         return heuristics
 
-    # Use more context than the previous implementation, but still cap cost.
-    from google import genai
-    from google.genai import types
+    def _degraded(reason: str) -> dict:
+        log.warning("Flash Lite enrichment did not apply: %s", reason)
+        return {**heuristics, "feature_enrichment_error": reason}
 
+    try:
+        from google import genai
+        from google.genai import types
+    except ImportError as e:
+        return _degraded(f"google-genai unavailable: {e}")
+
+    # Use more context than the previous implementation, but still cap cost.
     truncated = text[:8000] if len(text) > 8000 else text
 
     prompt = (
@@ -598,24 +731,50 @@ def extract_quality_features(text: str) -> dict:
                 response_mime_type="application/json",
             ),
         )
-        raw = response.text or "{}"
-        enriched = json.loads(raw)
-        return _merge_feature_dicts(heuristics, enriched)
-    except json.JSONDecodeError:
-        log.warning("Flash Lite returned non-JSON: %s", response.text[:200] if response.text else "(empty)")
-        return heuristics
+        raw = response.text
     except Exception as e:
-        log.warning("Flash Lite extraction failed: %s", e)
-        return heuristics
+        return _degraded(f"Gemini call failed: {type(e).__name__}: {e}")
+
+    if not raw or not raw.strip():
+        return _degraded("Gemini returned empty output")
+    try:
+        enriched = json.loads(raw)
+    except json.JSONDecodeError:
+        return _degraded(f"Gemini returned non-JSON: {raw[:200]}")
+    if not isinstance(enriched, dict):
+        return _degraded(f"Gemini returned {type(enriched).__name__}, expected object")
+    merged = _merge_feature_dicts(heuristics, enriched)
+    merged["feature_source"] = "heuristic+gemini"
+    return merged
 
 
 # -- Main assessment ----------------------------------------------------------
 
+def is_degraded(card: dict) -> bool:
+    """True when a stored quality card cannot be trusted as a complete verdict.
+
+    Degraded = a lookup failed (check_failures non-empty), or the card predates
+    the retraction_check field, when failed lookups were stored as
+    retracted=False and are indistinguishable from real negatives.
+    """
+    return bool(card.get("check_failures")) or "retraction_check" not in card
+
+
+def _paper_pmid(paper: dict) -> str | None:
+    ext = paper.get("external_ids") or {}
+    pmid = ext.get("PubMed") if isinstance(ext, dict) else None
+    return str(pmid) if pmid else None
+
+
 def assess_paper(paper_id: str, db) -> PaperQuality:
-    """Run all quality checks on a paper. Caches result in db."""
+    """Run all quality checks on a paper. Caches result in db.
+
+    A cached card is reused only if it is not degraded; otherwise the checks
+    re-run so a transient lookup failure does not stick.
+    """
     # Check cache first
     cached = db.get_paper_quality(paper_id)
-    if cached:
+    if cached and not is_degraded(cached):
         return PaperQuality(**cached)
 
     paper = db.get_paper(paper_id)
@@ -636,19 +795,30 @@ def assess_paper(paper_id: str, db) -> PaperQuality:
 
     # -- Retraction check --
     if doi:
-        retracted, detail = check_retraction(doi)
-        q.retracted = retracted
-        q.retraction_detail = detail
-        q.checks_run.append("retraction")
+        rr = check_retraction(doi, pmid=_paper_pmid(paper))
+        q.retracted = rr.retracted
+        q.retraction_detail = rr.detail
+        q.retraction_check = rr.status
+        if rr.status == "complete":
+            q.checks_run.append("retraction")
+        elif rr.status.startswith("failed: "):
+            q.check_failures.append(f"retraction: {rr.status.removeprefix('failed: ')}")
+        else:
+            q.missing_fields.append(f"retraction_undetermined:{rr.status.removeprefix('unavailable: ')}")
     else:
+        q.retraction_check = "not_run: no DOI"
         q.missing_fields.append("doi_missing:retraction_check_skipped")
 
     # -- Funding check --
     if doi:
-        classification, entities = check_funding(doi)
-        q.funding_source = classification
-        q.funding_entities = entities
-        q.checks_run.append("funding")
+        try:
+            classification, entities = check_funding(doi)
+        except QualityLookupError as e:
+            q.check_failures.append(f"funding: {e}")
+        else:
+            q.funding_source = classification
+            q.funding_entities = entities
+            q.checks_run.append("funding")
     else:
         q.missing_fields.append("doi_missing:funding_check_skipped")
 
@@ -668,6 +838,8 @@ def assess_paper(paper_id: str, db) -> PaperQuality:
         q.has_effect_size_ci = features.get("has_effect_size_ci")
         q.data_availability = features.get("data_availability", "not-mentioned")
         q.all_hypotheses_confirmed = features.get("all_hypotheses_confirmed")
+        q.feature_source = features.get("feature_source", "heuristic")
+        q.feature_enrichment_error = features.get("feature_enrichment_error", "")
         q.checks_run.append("feature_extraction")
     else:
         q.missing_fields.append("no_text:feature_extraction_skipped")
