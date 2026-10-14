@@ -19,6 +19,7 @@ from research_mcp.db import PaperDB
 from research_mcp.discovery import SemanticScholar
 from research_mcp.openalex import OpenAlex
 from research_mcp.europepmc import EuropePMC
+from research_mcp.alphaxiv import AlphaXiv
 from research_mcp.pubmed import PubMed
 from research_mcp.papers import corpus_store, download_paper, download_url, extract_text
 from research_mcp.corpus.identity import parse_source_identifier
@@ -93,6 +94,7 @@ def create_mcp(
             email=os.environ.get("OPENALEX_EMAIL"),
         )
         epmc = EuropePMC()
+        alphaxiv = AlphaXiv()
         pubmed = PubMed(
             api_key=os.environ.get("NCBI_API_KEY"),
             email=os.environ.get("NCBI_EMAIL"),
@@ -105,10 +107,11 @@ def create_mcp(
         try:
             yield {
                 "db": db, "s2": s2, "oa": oa, "epmc": epmc, "pubmed": pubmed,
-                "exa": exa, "selve_root": selve_root,
+                "alphaxiv": alphaxiv, "exa": exa, "selve_root": selve_root,
             }
         finally:
             epmc.close()
+            alphaxiv.close()
             pubmed.close()
 
     mcp = FastMCP(
@@ -117,7 +120,7 @@ def create_mcp(
         instructions=(
             "Research paper discovery and corpus management via Semantic Scholar.\n\n"
             "Workflow:\n"
-            "1. search_papers — live S2 search for papers by topic\n"
+            "1. search_papers — live S2 search for papers by topic (backends: openalex, europepmc, alphaxiv for arXiv/AI-ML)\n"
             "2. save_paper — save a discovered paper to local corpus\n"
             "3. fetch_paper — download PDF and extract full text (Sci-Hub + OA)\n"
             "4. prepare_evidence — score paper chunks for relevance (RCS). Use before ask_papers for better synthesis.\n"
@@ -147,8 +150,8 @@ def create_mcp(
             "- S2 effective rate limit is ~1 req/5sec. Surveillance scripts need 4-5s delays.\n"
             "- S2 hits 403 intermittently. Switch to backend:\"openalex\" (general) or backend:\"europepmc\" (biomedical, returns full abstracts) for the rest of the session.\n"
             "- S2 misses landmark papers by keyword. Use backend:\"openalex\" for known-item retrieval.\n"
-            "- S2 returns empty for AI/ML topics. Exa is more reliable for recent AI papers.\n"
-            "- S2 has no date/recency filtering. Use search_preprints for date-bounded searches.\n"
+            "- S2 returns empty for AI/ML topics. Use backend:\"alphaxiv\" (arXiv full-text keyword search with page-numbered match snippets) or \"alphaxiv_embedding\" (semantic); results' arXiv:<id> paper_ids work with save_paper.\n"
+            "- S2 has no date/recency filtering. alphaXiv backends take published_after/published_before; use search_preprints for bioRxiv/medRxiv windows.\n"
             "- PMC URLs blocked by CAPTCHA. Use fetch_paper via DOI instead.\n"
             "- CPIC PDF supplements not parseable. Use CPIC website HTML or Exa.\n"
             "- JCI DOIs (10.1515/jci-*) don't resolve. Use arXiv URLs directly."
@@ -164,6 +167,9 @@ def create_mcp(
         query: str,
         limit: int = 10,
         backend: str | None = None,
+        published_after: str | None = None,
+        published_before: str | None = None,
+        prioritize: str = "default",
     ) -> list[dict] | dict:
         """Search for papers. Returns titles, abstracts, citation counts.
 
@@ -174,10 +180,20 @@ def create_mcp(
         Args:
             query: Search query.
             limit: Max results (capped at 50).
-            backend: Force a backend: "s2", "openalex", or "europepmc". If None,
-                tries S2 then falls back to OpenAlex. Use "europepmc" for
-                biomedical literature (returns full abstracts) or as a non-S2
-                path when S2 and OpenAlex are rate-limited.
+            backend: Force a backend: "s2", "openalex", "europepmc", "alphaxiv",
+                or "alphaxiv_embedding". If None, tries S2 then falls back to
+                OpenAlex. Use "europepmc" for biomedical literature (returns full
+                abstracts) or as a non-S2 path when S2 and OpenAlex are
+                rate-limited. Use "alphaxiv" for AI/ML and other arXiv topics:
+                full-text keyword search whose hits carry page-numbered match
+                snippets (short exact terms work best: method names, acronyms,
+                benchmarks). "alphaxiv_embedding" is semantic search over
+                titles/abstracts (phrase the question in plain words). alphaXiv
+                pools are fixed server-side (~25 keyword, ~15 embedding).
+            published_after: Inclusive YYYY-MM-DD lower bound (alphaXiv backends only).
+            published_before: Inclusive YYYY-MM-DD upper bound (alphaXiv backends only).
+            prioritize: "default", "recency", "historical", or "popular" ranking
+                (alphaXiv backends only).
         """
         s2 = ctx.lifespan_context["s2"]
         oa = ctx.lifespan_context["oa"]
@@ -185,7 +201,26 @@ def create_mcp(
         results = None
         used_backend = None
 
-        if backend == "europepmc":
+        is_alphaxiv = backend in ("alphaxiv", "alphaxiv_embedding")
+        if not is_alphaxiv and (published_after or published_before or prioritize != "default"):
+            return {"error": "published_after/published_before/prioritize are only supported by "
+                             "backend='alphaxiv' or 'alphaxiv_embedding'."}
+
+        if is_alphaxiv:
+            strategy = "embedding" if backend == "alphaxiv_embedding" else "keyword"
+            try:
+                results = ctx.lifespan_context["alphaxiv"].search(
+                    query, limit=capped, strategy=strategy,
+                    published_after=published_after, published_before=published_before,
+                    prioritize=prioritize,
+                )
+                used_backend = backend
+            except ValueError as e:
+                return {"error": str(e)}
+            except RuntimeError as e:
+                log.warning("alphaXiv search failed: %s", e)
+                return {"error": f"alphaXiv unavailable. ({e})"}
+        elif backend == "europepmc":
             try:
                 results = ctx.lifespan_context["epmc"].search(query, limit=capped)
                 used_backend = "europepmc"

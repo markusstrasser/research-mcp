@@ -284,3 +284,36 @@ def test_biomedical_gate_parses_pmid_prefix(tmp_path):
     assert _biomedical_epmc_id(db, "PMID:20301428") == ("MED", "20301428")
     assert _biomedical_epmc_id(db, "PMCID:1234567") == ("PMC", "1234567")
     assert _biomedical_epmc_id(db, "PMC7654321") == ("PMC", "PMC7654321")
+
+
+@pytest.mark.anyio
+@respx.mock
+async def test_search_papers_alphaxiv_routes_with_controls(mcp):
+    from research_mcp.alphaxiv import ALPHAXIV_BASE
+
+    route = respx.get(f"{ALPHAXIV_BASE}/search/v2/paper/discover/embedding").mock(
+        return_value=httpx.Response(200, json=[{
+            "paperId": "2609.35521", "title": "Chunk-Level SAEs", "abstract": "a" * 400,
+            "publicationDate": "2026-09-28T16:11:30.000Z", "votes": 6,
+        }])
+    )
+    async with Client(mcp) as client:
+        result = await client.call_tool("search_papers", {
+            "query": "sae features", "backend": "alphaxiv_embedding",
+            "published_after": "2026-01-01", "prioritize": "recency",
+        })
+        data = json.loads(result.content[0].text)
+    assert route.calls.last.request.url.params["publishedAfter"] == "2026-01-01"
+    assert data[0]["paper_id"] == "arXiv:2609.35521"
+    assert data[0]["source_backend"] == "alphaxiv"
+    assert data[0]["abstract"].endswith("...")
+
+
+@pytest.mark.anyio
+async def test_search_papers_date_filter_rejected_off_alphaxiv(mcp):
+    async with Client(mcp) as client:
+        result = await client.call_tool("search_papers", {
+            "query": "x", "backend": "openalex", "published_after": "2026-01-01",
+        })
+        data = json.loads(result.content[0].text)
+    assert "only supported" in data["error"]
