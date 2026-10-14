@@ -1,4 +1,4 @@
-"""Marker 2 on Modal — GPU PDF → markdown (no LLM cleanup by default).
+"""Marker 2 on Modal — GPU PDF → markdown with Gemini LLM cleanup.
 
 Marker 2 (surya-ocr≥0.22) serves its VLM through vLLM. The stock backend
 spawns `docker run vllm/vllm-openai…`, which Modal containers cannot do.
@@ -7,11 +7,9 @@ the same container and point Marker at it with SURYA_INFERENCE_URL.
 
 Defaults (operator 2026-07-21):
   - marker-pdf ≥2.0, --mode balanced
-  - no --use_llm. The 07-21 default ran Gemini 3.8 Flash cleanup; the Gemini
-    critique-only policy (reaffirmed 2026-09-23) excludes it, and the Modal
-    secret's key has been rejected since at least 2026-10-01 (54/54 October
-    parses: API_KEY_INVALID, Marker silently kept the non-LLM text). Re-enable
-    with parser_config {"use_llm": true} and a valid gemini-api-key secret.
+  - --use_llm with gemini-3.8-flash (thinking_budget=0). The secret's key was
+    dead for every October parse until 2026-10-14 (API_KEY_INVALID; Marker kept
+    its non-LLM text); llm_errors in the result is the check.
   - L4 GPU (24 GB — T4 16 GB is tight for surya-ocr-2)
 
 Cost model (measured 2026-09-23, corpus-marker v4, 41-page PDF):
@@ -22,6 +20,7 @@ Cost model (measured 2026-09-23, corpus-marker v4, 41-page PDF):
   - min_containers=0 → idle cost = $0
 
 Deploy:
+  modal secret create gemini-api-key GEMINI_API_KEY="$GEMINI_API_KEY_METERED" --force
   uv run --with modal modal deploy scripts/corpus_marker_modal.py
 
 Use through research-mcp / corpus-core ingest with parser marker-modal.
@@ -209,7 +208,7 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
                 "input_index": input_index}
 
     cfg = {
-        "use_llm": False,
+        "use_llm": True,
         "extract_images": True,
         "mode": "balanced",
         "llm_service": "marker.services.gemini.GoogleGeminiService",
