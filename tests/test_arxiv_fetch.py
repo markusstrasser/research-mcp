@@ -89,3 +89,39 @@ def test_local_write_error_is_not_a_source_failure(monkeypatch, tmp_path):
     readonly.chmod(0o500)
     with pytest.raises(PermissionError):
         papers._download_url("https://x/p.pdf", readonly / "p.pdf", [])
+
+
+def test_openalex_content_skipped_without_key(monkeypatch, tmp_path):
+    monkeypatch.delenv("OPENALEX_API_KEY", raising=False)
+    attempts = []
+    assert papers._openalex_content_pdf("10.1/x", tmp_path / "p.pdf", attempts) is None
+    assert attempts == [("openalex-content", "skipped: no OPENALEX_API_KEY")]
+
+
+def test_openalex_content_downloads_cached_pdf(monkeypatch, tmp_path):
+    import io
+    import json as _json
+
+    monkeypatch.setenv("OPENALEX_API_KEY", "k")
+    seen = []
+
+    class Resp(io.BytesIO):
+        def __init__(self, body, ctype):
+            super().__init__(body)
+            self.headers = {"Content-Type": ctype}
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def urlopen(req, timeout):
+        seen.append(req.full_url)
+        if "api.openalex.org" in req.full_url:
+            return Resp(_json.dumps({"has_content": {"pdf": True},
+                                     "content_urls": {"pdf": "https://content.openalex.org/works/W1.pdf"}}).encode(),
+                        "application/json")
+        return Resp(b"%PDF" + b"x" * 2000, "application/pdf")
+
+    monkeypatch.setattr(papers.urllib.request, "urlopen", urlopen)
+    attempts = []
+    out = papers._openalex_content_pdf("10.1/x", tmp_path / "p.pdf", attempts)
+    assert out == tmp_path / "p.pdf" and attempts == []
+    assert seen[1] == "https://content.openalex.org/works/W1.pdf?api_key=k"

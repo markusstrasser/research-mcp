@@ -7,7 +7,7 @@ Downstream code resolves `paper_id` to an on-disk path through that store.
 
 Extraction pipeline (in order):
   1. Marker output: parsed/paper.md if ingested with parse
-  2. Gemini Flash-Lite: upload PDF → structured markdown
+  2. GPT vision (llmx, codex subscription): page images → markdown
   3. PyMuPDF raw text (last-resort offline fallback)
 """
 
@@ -164,6 +164,8 @@ def download_paper(doi: str) -> str:
                 pdf_path = _download_url(ua_url, dest, attempts)
                 if pdf_path:
                     break
+        if not pdf_path:  # OpenAlex content: cached OA PDFs for ~55M works, $0.01 each (needs a key)
+            pdf_path = _openalex_content_pdf(doi, dest, attempts)
         if not pdf_path:
             pdf_path = _download_url(f"https://doi.org/{doi}", dest, attempts)
         if not pdf_path:
@@ -285,7 +287,7 @@ def extract_text(paper_id: str) -> tuple[str, str]:
     Resolution order (Phase 1.5 of substrate-migration plan):
       1. Any ``parsed.<parser_id>/page.md`` from a local extractor (mineru,
          pymupdf4llm, trafilatura) — first found wins.
-      2. research_mcp.corpus.extract.pdf_llm fallback (Gemini Flash-Lite).
+      2. research_mcp.corpus.extract.pdf_llm fallback (GPT-6 Luna vision via llmx).
       3. PyMuPDF raw text — last-resort offline.
     """
     rec = corpus_store().get(paper_id)  # raises PaperNotFoundError on miss
@@ -331,6 +333,42 @@ def _extract_with_pymupdf(pdf_path: Path) -> str:
             pages.append(text)
     doc.close()
     return "\n\n".join(pages)
+
+
+def _openalex_content_pdf(
+    doi: str, dest: Path, attempts: list[tuple[str, str]]
+) -> Optional[Path]:
+    """Download OpenAlex's cached copy of the PDF (content.openalex.org).
+
+    Covers about half of OA articles published since mid-2026, the slice where the
+    other sources most often fail. Requires OPENALEX_API_KEY; each PDF costs $0.01
+    of the key's $1/day budget, so it runs after the free sources.
+    """
+    key = os.environ.get("OPENALEX_API_KEY")
+    if not key:
+        attempts.append(("openalex-content", "skipped: no OPENALEX_API_KEY"))
+        return None
+    lookup = (f"https://api.openalex.org/works/doi:{urllib.parse.quote(doi)}"
+              f"?select=id,has_content,content_urls&api_key={key}")
+    try:
+        req = urllib.request.Request(lookup, headers={"User-Agent": "research-mcp/0.2"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            work = json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        attempts.append(("openalex-content", f"work lookup HTTP {e.code}"))
+        return None
+    except (*_NET_ERRORS, json.JSONDecodeError) as e:
+        attempts.append(("openalex-content", f"work lookup failed: {e}"))
+        return None
+    pdf_url = ((work.get("content_urls") or {}).get("pdf")
+               if (work.get("has_content") or {}).get("pdf") else None)
+    if not pdf_url:
+        attempts.append(("openalex-content", "no cached PDF"))
+        return None
+    sub: list[tuple[str, str]] = []
+    path = _download_url(f"{pdf_url}?api_key={key}", dest, sub)
+    attempts.extend(("openalex-content", why) for _, why in sub)
+    return path
 
 
 def _try_scihub(
