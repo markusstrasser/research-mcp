@@ -273,6 +273,10 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
         ]
         if cfg_keys.get("use_llm"):
             cmd.append("--use_llm")
+            # Marker 2.0.0 reads llm_service only from the CLI flag (ConfigParser.get_llm_service),
+            # never from --config_json; without the flag it silently falls back to Gemini.
+            if cfg_keys.get("llm_service"):
+                cmd += ["--llm_service", str(cfg_keys["llm_service"])]
         if page_range:
             cmd += ["--page_range", str(page_range)]
 
