@@ -31,7 +31,7 @@ from research_mcp.cag import ask_corpus, ask_corpus_rcs
 from research_mcp.rcs import prepare_evidence_async
 from research_mcp.extraction import extract_table_async, COLUMN_PRESETS
 from research_mcp.exa_verify import get_exa_client, exa_verify_claim, exa_verify_with_quote
-from research_mcp.quality import resolve_doi_metadata
+from research_mcp.quality import is_degraded, resolve_doi_metadata
 from research_mcp.preprints import search_preprints as _search_preprints
 from research_mcp.deep_research import (
     run_deep_research as _run_deep_research,
@@ -782,7 +782,12 @@ def create_mcp(
                 if paper_meta.get("title"):
                     result["title"] = paper_meta["title"]
             if quality_card:
-                result["quality_status"] = "assessed"
+                if "error" in quality_card:
+                    result["quality_status"] = "failed"
+                elif is_degraded(quality_card):
+                    result["quality_status"] = "degraded"
+                else:
+                    result["quality_status"] = "assessed"
                 result["quality"] = quality_card
 
             return result
@@ -809,7 +814,9 @@ def create_mcp(
     def get_paper(ctx: Context, paper_id: str) -> dict:
         """Get full details of a saved paper from the local corpus.
 
-        Includes quality_status: 'assessed' (with quality card) or 'unassessed'.
+        Includes quality_status: 'assessed', 'degraded' (a lookup failed or the card
+        predates retraction_check; retracted=None means unknown; re-run fetch_paper to
+        re-assess) or 'unassessed'.
         """
         db = ctx.lifespan_context["db"]
         paper = db.get_paper(paper_id)
@@ -818,7 +825,7 @@ def create_mcp(
         # Quality-by-default: flag unassessed papers
         quality = db.get_paper_quality(paper_id)
         if quality:
-            paper["quality_status"] = "assessed"
+            paper["quality_status"] = "degraded" if is_degraded(quality) else "assessed"
             paper["quality"] = quality
         else:
             paper["quality_status"] = "unassessed"
