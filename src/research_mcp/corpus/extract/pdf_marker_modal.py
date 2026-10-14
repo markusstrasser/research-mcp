@@ -38,13 +38,11 @@ def _lookup_fn():
         from ..store import OptionalDependencyError
 
         raise OptionalDependencyError(
-            "parser 'marker-modal' needs the optional `modal` dependency, which "
-            "is not installed.\n"
-            "  Install Modal support in the research-mcp environment.   "
-            "(or add [modal] to your uv tool install)\n"
-            "  Or use a local parser: --parser pymupdf4llm\n"
-            "  modal is kept optional so consumers with a pinned modal version "
-            "are not silently upgraded."
+            "parser 'marker-modal' needs `modal`, a research-mcp dependency that "
+            "is missing from this environment.\n"
+            "  Re-sync it: `uv sync` in ~/Projects/research-mcp, and "
+            "`uv tool install --force --editable ~/Projects/research-mcp` for the CLI.\n"
+            "  Or use a local parser: --parser pymupdf4llm"
         ) from e
     global _CACHED_FN
     try:
