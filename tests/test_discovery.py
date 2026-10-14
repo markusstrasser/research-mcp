@@ -81,3 +81,28 @@ def test_search_empty(s2):
         return_value=httpx.Response(200, json={"total": 0, "data": []})
     )
     assert s2.search("nonexistent topic xyz") == []
+
+
+@respx.mock
+def test_search_without_data_envelope_raises(s2):
+    respx.get(f"{S2_BASE}/paper/search").mock(
+        return_value=httpx.Response(200, json={"message": "unexpected"})
+    )
+    with pytest.raises(RuntimeError, match="no 'data'"):
+        s2.search("anything")
+
+
+@respx.mock
+def test_search_total_zero_without_data_is_empty(s2):
+    respx.get(f"{S2_BASE}/paper/search").mock(
+        return_value=httpx.Response(200, json={"total": 0, "offset": 0})
+    )
+    assert s2.search("nothing") == []
+
+
+@respx.mock
+def test_unknown_paper_references_is_none_not_empty(s2):
+    respx.get(f"{S2_BASE}/paper/missing/references").mock(return_value=httpx.Response(404))
+    respx.get(f"{S2_BASE}/paper/missing/citations").mock(return_value=httpx.Response(404))
+    assert s2.get_references("missing") is None
+    assert s2.get_citations("missing") is None

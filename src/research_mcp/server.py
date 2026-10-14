@@ -254,7 +254,7 @@ def create_mcp(
                 log.info("S2 search failed (%s), falling back to OpenAlex", cause)
                 try:
                     results = oa.search(query, limit=capped)
-                    used_backend = "openalex"
+                    used_backend = f"openalex (fallback: S2 unavailable, {type(cause).__name__})"
                 except (RetryError, httpx.HTTPError) as e2:
                     cause2 = e2.last_attempt.exception() if isinstance(e2, RetryError) and e2.last_attempt else e2
                     log.warning("Both S2 and OpenAlex failed: %s", cause2)
@@ -263,6 +263,11 @@ def create_mcp(
         for r in results:
             if r.get("abstract") and len(r["abstract"]) > 300:
                 r["abstract"] = r["abstract"][:300] + "..."
+            # Visible per result, so a silent S2 -> OpenAlex substitution shows up.
+            if used_backend.startswith("openalex ("):
+                r["source_backend"] = used_backend
+            else:
+                r.setdefault("source_backend", used_backend)
         log.debug("search_papers used backend=%s, %d results", used_backend, len(results))
         return results
 
@@ -274,7 +279,7 @@ def create_mcp(
         days: int = 7,
         category: str | None = None,
         max_results: int = 20,
-    ) -> list[dict]:
+    ) -> dict:
         """Search bioRxiv/medRxiv for recent preprints matching keywords.
 
         The bioRxiv API supports date-range browsing. Keywords are matched
@@ -292,18 +297,25 @@ def create_mcp(
             category: Optional bioRxiv/medRxiv category filter (e.g. "genomics",
                       "bioinformatics", "genetics", "genetic and genomic medicine").
             max_results: Max papers to return (default 20).
+
+        Returns {"results", "matched", "scanned", "total_in_window", "complete"}.
+        complete=false means the window held more papers than one call scans
+        (3,000); narrow `days` or add `category` to cover it.
         """
-        results = _search_preprints(
-            query,
-            server=server,
-            days=days,
-            category=category,
-            max_results=max_results,
-        )
-        for r in results:
+        try:
+            out = _search_preprints(
+                query,
+                server=server,
+                days=days,
+                category=category,
+                max_results=max_results,
+            )
+        except RuntimeError as e:
+            return {"error": str(e)}
+        for r in out["results"]:
             if r.get("abstract") and len(r["abstract"]) > 300:
                 r["abstract"] = r["abstract"][:300] + "..."
-        return results
+        return out
 
     @mcp.tool(annotations=_RO, tags={"discovery"})
     def traverse_citations(
@@ -338,14 +350,24 @@ def create_mcp(
             failed_dirs: list[str] = []
             if direction in ("references", "both"):
                 try:
-                    refs.extend(s2.get_references(seed_id) or [])
-                except RetryError as e:
+                    found = s2.get_references(seed_id)
+                    if found is None:
+                        warnings.append(f"{seed_id} not found on Semantic Scholar; no references for it.")
+                    else:
+                        refs.extend(found)
+                except (RetryError, httpx.HTTPError) as e:
+                    # Raw HTTPError = 403, which is not retried and so arrives unwrapped.
                     failed_dirs.append("references")
                     log.warning("get_references failed for %s: %s", seed_id, e)
             if direction in ("citations", "both"):
                 try:
-                    refs.extend(s2.get_citations(seed_id) or [])
-                except RetryError as e:
+                    found = s2.get_citations(seed_id)
+                    if found is None:
+                        warnings.append(f"{seed_id} not found on Semantic Scholar; no citations for it.")
+                    else:
+                        refs.extend(found)
+                except (RetryError, httpx.HTTPError) as e:
+                    # Raw HTTPError = 403, which is not retried and so arrives unwrapped.
                     failed_dirs.append("citations")
                     log.warning("get_citations failed for %s: %s", seed_id, e)
 
@@ -368,8 +390,10 @@ def create_mcp(
                             refs.extend(epmc.references(source, ext_id, limit=100))
                         if "citations" in failed_dirs:
                             refs.extend(epmc.citations(source, ext_id, limit=100))
-                        log.info("EuropePMC citation fallback used for %s (%s)",
-                                 seed_id, "/".join(failed_dirs))
+                        warnings.append(
+                            f"S2 unavailable for {seed_id}; its {'/'.join(failed_dirs)} came from "
+                            f"EuropePMC (biomedical index, up to 100 per direction)."
+                        )
                     except (RuntimeError, httpx.HTTPError) as e:
                         warnings.append(f"EuropePMC fallback failed for {seed_id}: {e}")
 
@@ -649,6 +673,7 @@ def create_mcp(
                     else:
                         return {"error": f"Paper {paper_id} has no DOI or OA URL."}
 
+            metadata_note = None
             if doi and not paper_id:
                 # Always key the corpus row by the REQUESTED DOI so callers can
                 # find what they asked for. S2 enrichment is supplementary and
@@ -667,8 +692,10 @@ def create_mcp(
                 target_paper_id = doi.replace("/", "_")
                 try:
                     s2_paper = s2.get_paper(f"DOI:{doi}")
-                except Exception:
+                except (RetryError, httpx.HTTPError) as e:
+                    cause = e.last_attempt.exception() if isinstance(e, RetryError) and e.last_attempt else e
                     s2_paper = None
+                    metadata_note = f"S2 metadata lookup failed ({cause}); saved with a placeholder title"
                 if s2_paper:
                     # Enrich with S2 metadata but override identity fields to
                     # match the requested DOI. The PDF we'll fetch is keyed on
@@ -746,6 +773,7 @@ def create_mcp(
                 "size_mb": round(pdf_path.stat().st_size / 1_048_576, 1),
                 "text_chars": chars,
                 "text_source": text_source,
+                **({"metadata_warning": metadata_note} if metadata_note else {}),
                 "est_tokens": est_tokens,
                 "preview": full_text[:500] + "..." if chars > 500 else full_text,
             }

@@ -55,8 +55,10 @@ class SemanticScholar:
         )
         if not resp.is_success:
             self._raise_with_backoff(resp)
-        data = resp.json().get("data", [])
-        results = [self._normalize(p) for p in data]
+        payload = resp.json()
+        if "data" not in payload and payload.get("total") != 0:
+            raise RuntimeError(f"S2 search: response has no 'data' ({str(payload)[:200]})")
+        results = [self._normalize(p) for p in payload.get("data", [])]
         self.db.set_cache(cache_key, results)
         return results
 
@@ -86,8 +88,8 @@ class SemanticScholar:
         wait=wait_exponential(min=2, max=30),
         retry=retry_if_exception(_is_retryable),
     )
-    def get_references(self, paper_id: str, limit: int = 100) -> list[dict]:
-        """Get papers referenced by (cited in) the given paper."""
+    def get_references(self, paper_id: str, limit: int = 100) -> list[dict] | None:
+        """Get papers referenced by (cited in) the given paper; None if S2 has no such paper."""
         cache_key = f"refs:{paper_id}:{limit}"
         cached = self.db.get_cache(cache_key)
         if cached is not None:
@@ -99,10 +101,13 @@ class SemanticScholar:
             params={"fields": S2_FIELDS, "limit": limit},
         )
         if resp.status_code == 404:
-            return []
+            return None
         if not resp.is_success:
             self._raise_with_backoff(resp)
-        data = resp.json().get("data", [])
+        payload = resp.json()
+        if "data" not in payload:
+            raise RuntimeError(f"S2 {paper_id}: response has no 'data' ({str(payload)[:200]})")
+        data = payload["data"]
         results = [
             self._normalize(item["citedPaper"])
             for item in data
@@ -116,8 +121,8 @@ class SemanticScholar:
         wait=wait_exponential(min=2, max=30),
         retry=retry_if_exception(_is_retryable),
     )
-    def get_citations(self, paper_id: str, limit: int = 100) -> list[dict]:
-        """Get papers that cite the given paper."""
+    def get_citations(self, paper_id: str, limit: int = 100) -> list[dict] | None:
+        """Get papers that cite the given paper; None if S2 has no such paper."""
         cache_key = f"cites:{paper_id}:{limit}"
         cached = self.db.get_cache(cache_key)
         if cached is not None:
@@ -129,10 +134,13 @@ class SemanticScholar:
             params={"fields": S2_FIELDS, "limit": limit},
         )
         if resp.status_code == 404:
-            return []
+            return None
         if not resp.is_success:
             self._raise_with_backoff(resp)
-        data = resp.json().get("data", [])
+        payload = resp.json()
+        if "data" not in payload:
+            raise RuntimeError(f"S2 {paper_id}: response has no 'data' ({str(payload)[:200]})")
+        data = payload["data"]
         results = [
             self._normalize(item["citingPaper"])
             for item in data
