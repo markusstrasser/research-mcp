@@ -26,7 +26,7 @@ Tool picks (Marker 2.0 upgrade 2026-07-21; prior-art May-2026 GPL/MPS notes supe
 Opt-in parsers (NOT in DEFAULT_PARSER; pass via `--parser <name>`):
   - `marker`             Local Marker 2; default fast+disable_ocr (no VLM/LLM).
                          Install: `uv tool install 'marker-pdf>=2.0.0'`.
-  - `gemini-flash-lite`  Cloud LLM fallback for PDFs the local parsers fail.
+  - `gpt-vision`         LLM fallback (GPT-6 Luna via llmx) for PDFs the local parsers fail.
   - `liteparse`          Apache-2.0; Rust, model-free. Flat text only (no
                          structure) — fast text-layer extraction + office docs,
                          and a cheap scan-vs-digital preflight (extras
@@ -80,7 +80,7 @@ def _registry() -> dict[str, Callable[..., ExtractResult]]:
         "marker":            pdf_marker.extract,         # opt-in; local fast+no-OCR (no VLM)
         "marker-modal":      pdf_marker_modal.extract,   # DEFAULT (paper/preprint); Marker 2 balanced on Modal L4
         "liteparse":         pdf_liteparse.extract,      # opt-in; Apache-2.0, Rust, flat text
-        "gemini-flash-lite": pdf_llm.extract,
+        "gpt-vision": pdf_llm.extract,
     }
 
 

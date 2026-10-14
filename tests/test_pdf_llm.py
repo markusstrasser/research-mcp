@@ -1,76 +1,71 @@
-"""pdf_llm must not pin temperature and must fold its generation config into parser_id."""
+"""pdf_llm: GPT vision fallback via llmx — chunking, plan-limit fallback, fail-loud."""
 
-import sys
-from types import ModuleType, SimpleNamespace
+from pathlib import Path
+from types import SimpleNamespace
 
+import pymupdf
 import pytest
 
 from research_mcp.corpus.extract import pdf_llm
 
 
-def _response(text="# Title\n\nBody", finish="STOP", block=None, candidates=True):
-    return SimpleNamespace(
-        text=text,
-        prompt_feedback=SimpleNamespace(block_reason=block) if block else None,
-        candidates=[SimpleNamespace(finish_reason=SimpleNamespace(name=finish))]
-        if candidates else [],
-    )
+def _pdf(tmp_path: Path, pages: int) -> Path:
+    doc = pymupdf.open()
+    for i in range(pages):
+        doc.new_page().insert_text((72, 72), f"page {i + 1}")
+    path = tmp_path / "doc.pdf"
+    doc.save(path)
+    return path
 
 
-def _install_fake_genai(monkeypatch, configs, response=None):
-    class Client:
-        def __init__(self, api_key):
-            self.files = SimpleNamespace(upload=lambda file, config: "upload")
-            self.models = SimpleNamespace(generate_content=self.generate)
+def _fake_llmx(monkeypatch, behavior):
+    """behavior(model, images) -> (rc, text). Records calls."""
+    calls = []
+    monkeypatch.setattr(pdf_llm.shutil, "which", lambda name: "/bin/llmx")
 
-        def generate(self, model, contents, config):
-            configs.append(config)
-            return response if response is not None else _response()
+    def run(cmd, capture_output, text, timeout):
+        images = [a for a in cmd if a.endswith(".png")]
+        model = cmd[cmd.index("-m") + 1]
+        out = Path(cmd[cmd.index("-o") + 1])
+        calls.append((model, len(images)))
+        rc, body = behavior(model, images)
+        if rc == 0:
+            out.write_text(body)
+        return SimpleNamespace(returncode=rc, stderr="limit reached" if rc else "")
 
-    types = SimpleNamespace(
-        GenerateContentConfig=lambda **kw: kw,
-        ThinkingConfig=lambda **kw: kw,
-    )
-    genai = ModuleType("google.genai")
-    genai.Client, genai.types = Client, types
-    google = ModuleType("google")
-    google.genai = genai
-    monkeypatch.setitem(sys.modules, "google", google)
-    monkeypatch.setitem(sys.modules, "google.genai", genai)
-    monkeypatch.setitem(sys.modules, "google.genai.types", types)
-    monkeypatch.setenv("GEMINI_API_KEY", "test")
+    monkeypatch.setattr(pdf_llm.subprocess, "run", run)
+    return calls
 
 
-def test_generation_config_is_in_parser_id(monkeypatch, tmp_path):
-    configs = []
-    _install_fake_genai(monkeypatch, configs)
-    pdf = tmp_path / "p.pdf"
-    pdf.write_bytes(b"%PDF-1.4")
-
-    low = pdf_llm.extract(pdf)
-    high = pdf_llm.extract(pdf, parser_config={"thinking_level": "high"})
-
-    assert "temperature" not in configs[0]
-    assert configs[0]["thinking_config"] == {"thinking_level": "low"}
-    assert low.parser_id != high.parser_id
+def test_chunks_pages_and_joins_in_order(tmp_path, monkeypatch):
+    calls = _fake_llmx(monkeypatch, lambda m, imgs: (0, " ".join(Path(i).stem for i in imgs)))
+    result = pdf_llm.extract(_pdf(tmp_path, 9))
+    assert sorted(n for _, n in calls) == [1, 4, 4]
+    assert result.parsed_markdown.split() == [f"page-{i:04d}" for i in range(1, 10)]
+    assert result.page_count == 9 and result.extras == {"models_used": ["gpt-6-luna"]}
+    assert result.parser_id.startswith("gpt-6-luna-vision+cfg-")
 
 
-@pytest.mark.parametrize(
-    "response, needle",
-    [
-        (_response(text="# Title\n\nhalf a pap", finish="MAX_TOKENS"), "MAX_TOKENS"),
-        (_response(text=None, finish="SAFETY"), "SAFETY"),
-        (_response(text=None, block=SimpleNamespace(name="PROHIBITED_CONTENT"),
-                   candidates=False), "PROHIBITED_CONTENT"),
-        (_response(text=None, candidates=False), "no candidates"),
-        (_response(text="  "), "empty text"),
-    ],
-)
-def test_incomplete_generation_raises(monkeypatch, tmp_path, response, needle):
-    """A truncated, blocked or empty generation must never be stored as a full extraction."""
-    _install_fake_genai(monkeypatch, [], response)
-    pdf = tmp_path / "p.pdf"
-    pdf.write_bytes(b"%PDF-1.4")
+def test_plan_limit_falls_back_to_sol(tmp_path, monkeypatch):
+    calls = _fake_llmx(monkeypatch, lambda m, imgs: (6, "") if m == "gpt-6-luna" else (0, "text"))
+    result = pdf_llm.extract(_pdf(tmp_path, 2))
+    assert [m for m, _ in calls] == ["gpt-6-luna", "gpt-6.1-sol"]
+    assert result.extras == {"models_used": ["gpt-6.1-sol"]}
 
-    with pytest.raises(pdf_llm.LLMExtractionError, match=needle):
-        pdf_llm.extract(pdf)
+
+def test_failed_chunk_fails_extraction(tmp_path, monkeypatch):
+    _fake_llmx(monkeypatch, lambda m, imgs: (1, "") if "page-0005" in imgs[0] else (0, "ok"))
+    with pytest.raises(pdf_llm.LLMExtractionError, match="pages 0005-0008"):
+        pdf_llm.extract(_pdf(tmp_path, 8))
+
+
+def test_empty_transcription_fails(tmp_path, monkeypatch):
+    _fake_llmx(monkeypatch, lambda m, imgs: (0, "   "))
+    with pytest.raises(pdf_llm.LLMExtractionError, match="empty text"):
+        pdf_llm.extract(_pdf(tmp_path, 1))
+
+
+def test_missing_llmx_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(pdf_llm.shutil, "which", lambda name: None)
+    with pytest.raises(pdf_llm.LLMExtractionError, match="llmx"):
+        pdf_llm.extract(_pdf(tmp_path, 1))

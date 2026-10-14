@@ -318,7 +318,7 @@ def add_cli(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument("--glob", default="*.pdf", help="Glob with --dir (default: *.pdf)")
     p.add_argument("--parser", default="marker-modal",
                    choices=["marker-modal", "marker", "mineru", "pymupdf4llm",
-                            "gemini-flash-lite"],
+                            "gpt-vision"],
                    help="Extractor (default: marker-modal — GPU-parallel via Modal)")
     p.add_argument("--source-type", default="paper")
     p.add_argument("--max-parallel", type=int, default=10,

@@ -1,7 +1,7 @@
 """Ingest a source (PDF, HTML/URL) into the canonical store.
 
 CLI:
-    corpus ingest --pdf <path> [--doi …] [--pmid …] [--parser mineru|pymupdf4llm|gemini-flash-lite]
+    corpus ingest --pdf <path> [--doi …] [--pmid …] [--parser mineru|pymupdf4llm|gpt-vision]
     corpus ingest --url <url>  [--source-type webpage|blog_post|news]
     corpus ingest --html <path> --source-url <url>
     corpus ingest --revise --pdf <new> --paper-id <id>
@@ -716,7 +716,7 @@ def add_cli(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument(
         "--parser",
         default=None,
-        help="marker-modal|mineru|pymupdf4llm|trafilatura|marker|gemini-flash-lite "
+        help="marker-modal|mineru|pymupdf4llm|trafilatura|marker|gpt-vision "
         "(override default). Papers/preprints default to marker-modal "
         "(Marker 2 balanced + Gemini 3 Flash on Modal); "
         "'marker' is local fast+no-OCR opt-in (no VLM/LLM).",
