@@ -91,14 +91,33 @@ def _marker_version(bin_path: str) -> str:
     return "unknown"
 
 
+class MarkerOutputError(RuntimeError):
+    """Marker produced missing or corrupt output for part of the document."""
+
+
 def _pdf_page_count(pdf_path: Path) -> int:
+    """Exact page count for chunking; raises rather than guess.
+
+    A guessed count (e.g. regex over raw bytes) undercounts PDFs whose page
+    objects sit in compressed object streams, and chunked extraction would then
+    silently omit the trailing pages.
+    """
+    errors: list[str] = []
     try:
         from pypdf import PdfReader  # type: ignore
         return len(PdfReader(str(pdf_path)).pages)
-    except Exception:
-        raw = pdf_path.read_bytes()
-        matches = re.findall(rb"/Type\s*/Page[^s]", raw)
-        return max(1, len(matches))
+    except Exception as exc:  # noqa: BLE001 — try the second exact counter
+        errors.append(f"pypdf: {type(exc).__name__}: {exc}")
+    try:
+        import pymupdf  # type: ignore
+        with pymupdf.open(str(pdf_path)) as doc:
+            return doc.page_count
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"pymupdf: {type(exc).__name__}: {exc}")
+    raise MarkerOutputError(
+        f"cannot count pages of {pdf_path.name} for chunked Marker extraction "
+        f"({'; '.join(errors)}); rerun with chunk_pages=0"
+    )
 
 
 def _run_chunk(
@@ -151,13 +170,20 @@ def _stitch(chunk_outputs: list[Path], pdf_stem: str) -> tuple[str, dict, list[P
             cands = list(inner.glob("*_meta.json"))
             if cands:
                 meta_path = cands[0]
-        if md_path.exists():
-            md_chunks.append(md_path.read_text(encoding="utf-8", errors="replace"))
+        if not md_path.exists():
+            # Dropping the chunk would store the remaining pages as the full document.
+            raise MarkerOutputError(
+                f"Marker wrote no markdown for chunk {chunk.name} of {pdf_stem}"
+            )
+        md_chunks.append(md_path.read_text(encoding="utf-8", errors="replace"))
         if meta_path.exists():
             try:
                 meta_chunks.append(json.loads(meta_path.read_text()))
-            except json.JSONDecodeError:
-                pass
+            except json.JSONDecodeError as exc:
+                raise MarkerOutputError(
+                    f"Marker metadata for chunk {chunk.name} of {pdf_stem} is "
+                    f"corrupt JSON: {exc}"
+                ) from exc
         for fig in inner.glob("_page_*.jpeg"):
             image_paths.append(fig)
         for fig in inner.glob("_page_*.png"):

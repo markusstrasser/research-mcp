@@ -31,7 +31,16 @@ def extract_from_bytes(
         include_tables=cfg.get("include_tables", True),
         with_metadata=cfg.get("with_metadata", True),
         url=url,
-    ) or ""
+    )
+    if md is None:
+        # trafilatura returns None when it finds no main content; an empty
+        # ExtractResult would read as a successfully extracted empty page.
+        from ..parse_health import ContentValidityError
+
+        raise ContentValidityError(
+            f"trafilatura found no extractable content in {len(html_bytes)} "
+            f"bytes of HTML{f' from {url}' if url else ''}"
+        )
     version = getattr(trafilatura, "__version__", "unknown")
     return ExtractResult(
         parser_id=f"trafilatura@{version}+cfg-{config_md5(cfg)[:8]}",

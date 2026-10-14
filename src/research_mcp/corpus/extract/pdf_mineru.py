@@ -110,8 +110,10 @@ def extract(
         if cl_path.exists():
             try:
                 extras["content_list_block_count"] = len(json.loads(cl_path.read_text()))
-            except json.JSONDecodeError:
-                pass
+            except json.JSONDecodeError as exc:
+                # The markdown is the extraction product; the block list is an
+                # auxiliary artifact. Record its corruption in parser.json extras.
+                extras["content_list_error"] = f"corrupt JSON: {exc}"
 
     full_cfg = {"backend": backend, "method": method, "lang": lang, **cfg}
     cfg_md5 = config_md5(full_cfg)

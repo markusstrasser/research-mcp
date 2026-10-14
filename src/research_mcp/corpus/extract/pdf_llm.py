@@ -29,6 +29,44 @@ _DEFAULT_PROMPT = (
 _DEFAULT_THINKING_LEVEL = "low"
 
 
+class LLMExtractionError(RuntimeError):
+    """Gemini returned no usable full-document transcription."""
+
+
+def _reason_name(value) -> Optional[str]:
+    if value is None:
+        return None
+    return getattr(value, "name", None) or str(value)
+
+
+def _checked_text(response, *, model: str, pdf_name: str) -> str:
+    """Return the generated markdown only when the generation completed normally.
+
+    A blocked prompt, a non-STOP finish (MAX_TOKENS truncation, SAFETY,
+    RECITATION, ...) or an empty text part is a failed extraction: returning it
+    would store a partial or empty document as if it were the full source.
+    """
+    feedback = getattr(response, "prompt_feedback", None)
+    block = _reason_name(getattr(feedback, "block_reason", None))
+    if block and block != "BLOCKED_REASON_UNSPECIFIED":
+        raise LLMExtractionError(
+            f"{model} blocked the prompt for {pdf_name}: block_reason={block}"
+        )
+    candidates = getattr(response, "candidates", None) or []
+    if not candidates:
+        raise LLMExtractionError(f"{model} returned no candidates for {pdf_name}")
+    finish = _reason_name(getattr(candidates[0], "finish_reason", None))
+    if finish != "STOP":
+        raise LLMExtractionError(
+            f"{model} generation for {pdf_name} did not finish normally: "
+            f"finish_reason={finish}"
+        )
+    md = response.text or ""
+    if not md.strip():
+        raise LLMExtractionError(f"{model} returned empty text for {pdf_name}")
+    return md
+
+
 def extract(
     pdf_path: Path,
     *,
@@ -68,7 +106,7 @@ def extract(
             thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
         ),
     )
-    md = response.text or ""
+    md = _checked_text(response, model=model, pdf_name=pdf_path.name)
 
     # The generation settings are part of the parser identity: output from the old
     # temperature-0 config must not share a parser_id with this one.
