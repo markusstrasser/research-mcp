@@ -124,7 +124,7 @@ def create_mcp(
             "Workflow:\n"
             "1. search_papers — live S2 search for papers by topic (backends: openalex, europepmc, alphaxiv for arXiv/AI-ML)\n"
             "2. save_paper — save a discovered paper to local corpus\n"
-            "3. fetch_paper — download PDF and extract full text (Sci-Hub + OA)\n"
+            "3. fetch_paper — download PDF (arXiv, Sci-Hub, Unpaywall, OpenAlex) and extract full text; read text_source and quality_status, and treat a download error that names every source as a tool fault, not a paywall\n"
             "4. prepare_evidence — score paper chunks for relevance (RCS). Use before ask_papers for better synthesis.\n"
             "5. ask_papers — ask questions against full-text papers (Claude via the llmx subscription, ~160k-token corpus budget; papers_omitted counts what did not fit). Set use_rcs=True for scored evidence.\n"
             "6. traverse_citations — discover related papers via S2 citation graph (one hop). Falls back to EuropePMC for biomedical seeds when S2 is rate-limited.\n"
