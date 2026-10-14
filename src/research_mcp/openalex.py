@@ -63,8 +63,10 @@ class OpenAlex:
         )
         if not resp.is_success:
             self._raise_with_backoff(resp)
-        data = resp.json().get("results", [])
-        results = [self._normalize(w) for w in data]
+        payload = resp.json()
+        if "results" not in payload:
+            raise RuntimeError(f"OpenAlex search: response has no 'results' ({str(payload)[:200]})")
+        results = [self._normalize(w) for w in payload["results"]]
         self.db.set_cache(cache_key, results)
         return results
 

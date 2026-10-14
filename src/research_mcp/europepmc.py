@@ -83,7 +83,9 @@ class EuropePMC:
                 "pageSize": min(limit, 1000),
             },
         )
-        results = data.get("resultList", {}).get("result", [])
+        if "result" not in (data.get("resultList") or {}):
+            raise RuntimeError(f"EuropePMC search: no resultList.result ({str(data)[:200]})")
+        results = data["resultList"]["result"]
         return [self._normalize(r) for r in results[:limit]]
 
     def citations(self, source: str, ext_id: str, limit: int = 100) -> list[dict]:
@@ -103,10 +105,10 @@ class EuropePMC:
         )
         # citations → {"citationList": {"citation": [...]}}
         # references → {"referenceList": {"reference": [...]}}
-        if kind == "citations":
-            items = data.get("citationList", {}).get("citation", [])
-        else:
-            items = data.get("referenceList", {}).get("reference", [])
+        envelope, key = ("citationList", "citation") if kind == "citations" else ("referenceList", "reference")
+        if envelope not in data and data.get("hitCount") != 0:
+            raise RuntimeError(f"EuropePMC {kind}: no {envelope} ({str(data)[:200]})")
+        items = (data.get(envelope) or {}).get(key, [])
         return [self._normalize_citation(c) for c in items[:limit]]
 
     @staticmethod

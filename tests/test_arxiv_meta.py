@@ -19,7 +19,11 @@ FEED = """<?xml version='1.0' encoding='UTF-8'?>
 </feed>"""
 
 EMPTY = """<?xml version='1.0' encoding='UTF-8'?>
-<feed xmlns="http://www.w3.org/2005/Atom"><title>arXiv Query</title></feed>"""
+<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns="http://www.w3.org/2005/Atom">
+  <title>arXiv Query</title><opensearch:totalResults>0</opensearch:totalResults></feed>"""
+
+MALFORMED = """<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns="http://www.w3.org/2005/Atom"><title>maintenance</title></feed>"""
 
 
 @pytest.mark.parametrize("value,ok", [
@@ -52,3 +56,10 @@ def test_get_arxiv_paper_unknown_id():
 def test_get_arxiv_paper_rejects_slug():
     with pytest.raises(ValueError):
         get_arxiv_paper("2610.some-slug")
+
+
+@respx.mock
+def test_get_arxiv_paper_malformed_feed_raises():
+    respx.get(ARXIV_API).mock(return_value=httpx.Response(200, text=MALFORMED))
+    with pytest.raises(RuntimeError):
+        get_arxiv_paper("2610.99999")

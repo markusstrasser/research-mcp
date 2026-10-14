@@ -90,7 +90,9 @@ class AlphaXiv:
 
     @staticmethod
     def _normalize(raw: dict) -> dict:
-        arxiv_id = raw.get("paperId", "")
+        arxiv_id = raw.get("paperId")
+        if not arxiv_id:
+            raise RuntimeError(f"alphaXiv hit without paperId: {str(raw)[:200]}")
         date = raw.get("publicationDate") or ""
         year = int(date[:4]) if date[:4].isdigit() else None
         snippets: list[dict] = []

@@ -34,9 +34,13 @@ def get_arxiv_paper(arxiv_id: str, client: httpx.Client | None = None) -> dict |
         if own:
             client.close()
 
-    entry = ET.fromstring(resp.text).find("a:entry", _NS)
+    feed = ET.fromstring(resp.text)
+    entry = feed.find("a:entry", _NS)
     if entry is None:
-        return None
+        total = feed.findtext("{http://a9.com/-/spec/opensearch/1.1/}totalResults")
+        if total == "0":
+            return None  # arXiv has no such id
+        raise RuntimeError(f"arXiv API: feed without entry or totalResults=0 ({resp.text[:200]})")
     title = " ".join((entry.findtext("a:title", "", _NS)).split())
     if not title:  # arXiv returns an error entry with an empty title for unknown ids
         return None

@@ -619,7 +619,7 @@ def create_mcp(
             # S2 lags new arXiv submissions by days; arXiv itself is authoritative.
             try:
                 paper = get_arxiv_paper(arxiv_id)
-            except (ValueError, httpx.HTTPError, ET.ParseError) as e:
+            except (ValueError, RuntimeError, httpx.HTTPError, ET.ParseError) as e:
                 return {"error": f"{paper_id}: S2 {'failed (' + str(s2_failure) + ')' if s2_failure else 'has no record'}, "
                                  f"arXiv lookup failed ({e})"}
             if paper is not None:
