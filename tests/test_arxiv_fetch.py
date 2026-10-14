@@ -125,3 +125,48 @@ def test_openalex_content_downloads_cached_pdf(monkeypatch, tmp_path):
     out = papers._openalex_content_pdf("10.1/x", tmp_path / "p.pdf", attempts)
     assert out == tmp_path / "p.pdf" and attempts == []
     assert seen[1] == "https://content.openalex.org/works/W1.pdf?api_key=k"
+
+
+def _pdf_with_text(path, text):
+    import pymupdf
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 72), text)
+    doc.save(path)
+    return path
+
+
+def test_identity_check(tmp_path):
+    title = "Immigration and Crime: An International Perspective"
+    good = _pdf_with_text(tmp_path / "a.pdf", "Immigration and crime: an international perspective. Gunadi")
+    by_doi = _pdf_with_text(tmp_path / "b.pdf", "Some header doi:10.1093/oep/gpz057 text")
+    wrong = _pdf_with_text(tmp_path / "c.pdf", "Polymetry and Metaphysics in F. T. Prince")
+    assert papers._identity_mismatch(good, "10.1093/oep/gpz057", title) is None
+    assert papers._identity_mismatch(by_doi, "10.1093/oep/gpz057", title) is None
+    assert "title words" in papers._identity_mismatch(wrong, "10.1093/oep/gpz057", title)
+    assert papers._identity_mismatch(wrong, "10.1093/oep/gpz057", None) is None  # cannot judge
+
+
+def test_wrong_paper_rejected_and_next_source_used(monkeypatch, tmp_path):
+    import pytest
+
+    _no_cache(monkeypatch)
+    monkeypatch.setattr(papers, "SCIHUB_MIRRORS", ["https://m1"])
+    monkeypatch.setattr(papers, "_crossref_title", lambda doi, a: "Immigration and Crime International Perspective")
+
+    def scihub(doi, base, dest, attempts):
+        return _pdf_with_text(dest, "Polymetry and Metaphysics in F. T. Prince")
+
+    def unpaywall(doi, attempts):
+        return ["https://oa/right.pdf"]
+
+    def download(url, dest, attempts):
+        return _pdf_with_text(dest, "Immigration and Crime: an international perspective")
+
+    monkeypatch.setattr(papers, "_try_scihub", scihub)
+    monkeypatch.setattr(papers, "_unpaywall_pdf_urls", unpaywall)
+    monkeypatch.setattr(papers, "_download_url", download)
+    ingested = {}
+    monkeypatch.setattr(papers, "_ingest", lambda path, **k: ingested.setdefault("text", path.read_bytes()) and "pid")
+    assert papers.download_paper("10.1093/oep/gpz057") == "pid"
+    import pymupdf
+    assert "Immigration" in pymupdf.open(stream=ingested["text"], filetype="pdf")[0].get_text()

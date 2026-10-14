@@ -148,26 +148,38 @@ def download_paper(doi: str) -> str:
         dest = td_path / safe_name
 
         attempts: list[tuple[str, str]] = []
-        pdf_path: Optional[Path] = None
         arxiv_pdf = _arxiv_pdf_url(doi)
-        if (
-            arxiv_pdf
-        ):  # arXiv: go straight to the real PDF (Sci-Hub/doi.org can't serve it)
-            pdf_path = _download_url(arxiv_pdf, dest, attempts)
-        if not pdf_path:
+        # arXiv ids map to exactly one PDF URL, so identity needs no check there.
+        expected = None if arxiv_pdf else _crossref_title(doi, attempts)
+
+        def accept(path: Optional[Path], source: str) -> Optional[Path]:
+            """Keep a downloaded PDF only if it is the requested paper."""
+            if path is None or arxiv_pdf:
+                return path
+            mismatch = _identity_mismatch(path, doi, expected)
+            if mismatch:
+                attempts.append((source, f"wrong paper, rejected ({mismatch})"))
+                path.unlink(missing_ok=True)
+                return None
+            return path
+
+        def sources():
+            if arxiv_pdf:  # arXiv: go straight to the real PDF (Sci-Hub/doi.org can't serve it)
+                yield arxiv_pdf, lambda: _download_url(arxiv_pdf, dest, attempts)
             for base_url in SCIHUB_MIRRORS:
-                pdf_path = _try_scihub(doi, base_url, dest, attempts)
-                if pdf_path:
-                    break
-        if not pdf_path:  # unpaywall: OA PDFs (eLife/Frontiers/bioRxiv/PMC/institutional repos) Sci-Hub lacks
+                yield base_url, lambda b=base_url: _try_scihub(doi, b, dest, attempts)
+            # Unpaywall: OA PDFs (eLife/Frontiers/bioRxiv/PMC/institutional repos) Sci-Hub lacks
             for ua_url in _unpaywall_pdf_urls(doi, attempts):
-                pdf_path = _download_url(ua_url, dest, attempts)
-                if pdf_path:
-                    break
-        if not pdf_path:  # OpenAlex content: cached OA PDFs for ~55M works, $0.01 each (needs a key)
-            pdf_path = _openalex_content_pdf(doi, dest, attempts)
-        if not pdf_path:
-            pdf_path = _download_url(f"https://doi.org/{doi}", dest, attempts)
+                yield ua_url, lambda u=ua_url: _download_url(u, dest, attempts)
+            # OpenAlex content: cached OA PDFs for ~55M works, $0.01 each (needs a key)
+            yield "openalex-content", lambda: _openalex_content_pdf(doi, dest, attempts)
+            yield "doi.org", lambda: _download_url(f"https://doi.org/{doi}", dest, attempts)
+
+        pdf_path: Optional[Path] = None
+        for source, fetch in sources():
+            pdf_path = accept(fetch(), source)
+            if pdf_path:
+                break
         if not pdf_path:
             raise DownloadError(f"doi={doi}", attempts)
 
@@ -333,6 +345,48 @@ def _extract_with_pymupdf(pdf_path: Path) -> str:
             pages.append(text)
     doc.close()
     return "\n\n".join(pages)
+
+
+def _crossref_title(doi: str, attempts: list[tuple[str, str]]) -> Optional[str]:
+    """The DOI's registered title, used to reject a PDF of the wrong paper."""
+    url = f"https://api.crossref.org/works/{urllib.parse.quote(doi)}"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"research-mcp/0.2 (mailto:{_UNPAYWALL_EMAIL})"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            titles = json.loads(r.read().decode("utf-8", "replace")).get("message", {}).get("title") or []
+    except (*_NET_ERRORS, json.JSONDecodeError) as e:
+        attempts.append(("crossref", f"title lookup failed ({e}); identity checked by DOI text only"))
+        return None
+    return titles[0] if titles else None
+
+
+def _identity_mismatch(pdf_path: Path, doi: str, expected_title: Optional[str]) -> Optional[str]:
+    """None if the PDF is the requested paper, else a short reason.
+
+    Accepts when the DOI appears in the first pages' text, or when most of the
+    expected title's words do. 2026-10-14: a mirror served "Polymetry and
+    Metaphysics in F. T. Prince" for 10.1093/oep/gpz057 and it was ingested
+    under that DOI.
+    """
+    import pymupdf
+
+    try:
+        with pymupdf.open(pdf_path) as pdf:
+            head = " ".join(pdf[i].get_text() for i in range(min(2, len(pdf))))
+    except Exception as e:  # unreadable PDF is not the paper either
+        return f"unreadable PDF: {type(e).__name__}"
+    flat = re.sub(r"\s+", " ", head).lower()
+    if doi.lower() in flat:
+        return None
+    words = re.findall(r"[a-z]{4,}", (expected_title or "").lower())
+    # No registered title (Crossref down or unknown) or no text layer (scan): cannot
+    # judge. Accept rather than reject everything while Crossref is unreachable.
+    if not words or not flat.strip():
+        return None
+    hit = sum(w in flat for w in words) / len(words)
+    if hit >= 0.6:
+        return None
+    return f"{hit:.0%} of title words found; first page starts {head.strip()[:60]!r}"
 
 
 def _openalex_content_pdf(
