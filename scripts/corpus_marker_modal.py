@@ -85,7 +85,7 @@ image = (
 app = modal.App(
     "corpus-marker",
     image=image,
-    secrets=[modal.Secret.from_name("gemini-api-key")],
+    secrets=[modal.Secret.from_name("gemini-api-key"), modal.Secret.from_name("openrouter-api-key")],
 )
 
 
@@ -236,6 +236,7 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
         if k in {
             "use_llm", "extract_images", "llm_service", "gemini_model_name",
             "force_ocr", "redo_inline_math", "thinking_budget",
+            "openai_model", "openai_base_url", "openai_image_format",
         }
     }
     # Fold mode into the addressed config hash so balanced≠fast parses diverge.
@@ -249,7 +250,13 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
         pdf_path.write_bytes(pdf_bytes)
 
         cfg_path = td_path / "marker_config.json"
-        cfg_path.write_text(json.dumps(cfg_keys))
+        run_cfg = dict(cfg_keys)
+        # OpenAI-compatible service (e.g. GPT-6 Luna via OpenRouter): the key comes from
+        # the Modal secret and stays out of cfg_md5 and the parser id.
+        if "openai" in str(run_cfg.get("llm_service", "")).lower():
+            key_var = "OPENROUTER_API_KEY" if "openrouter" in str(run_cfg.get("openai_base_url", "")) else "OPENAI_API_KEY"
+            run_cfg["openai_api_key"] = os.environ.get(key_var)
+        cfg_path.write_text(json.dumps(run_cfg))
 
         out_dir = td_path / "out"
         out_dir.mkdir()
@@ -330,8 +337,12 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
     except ImportError:
         marker_version = "unknown"
 
-    gemini = (cfg.get("gemini_model_name", "unknown").replace(".", "_")
-              if cfg.get("use_llm") else "nollm")
+    if not cfg.get("use_llm"):
+        gemini = "nollm"
+    elif "openai" in str(cfg.get("llm_service", "")).lower():
+        gemini = str(cfg.get("openai_model", "unknown")).split("/")[-1].replace(".", "_")
+    else:
+        gemini = cfg.get("gemini_model_name", "unknown").replace(".", "_")
     parser_id = (
         f"marker-modal@{marker_version}"
         f"+{mode}+{gemini}+cfg-{cfg_md5[:8]}"
