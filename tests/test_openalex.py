@@ -165,3 +165,19 @@ def test_normalize_missing_fields(oa):
     assert r["authors"] == []
     assert r["venue"] is None
     assert r["open_access_url"] is None
+
+
+@respx.mock
+def test_budget_429_fails_fast_without_retry(tmp_path):
+    import time as _time
+
+    from research_mcp.openalex import OA_BASE, OpenAlex, OpenAlexBudgetExhausted
+    from research_mcp.db import PaperDB
+
+    route = respx.get(f"{OA_BASE}/works").mock(return_value=httpx.Response(
+        429, headers={"x-ratelimit-reset": "77377", "x-ratelimit-remaining-usd": "0"}, json={}))
+    oa = OpenAlex(PaperDB(tmp_path / "p.db"))
+    t0 = _time.monotonic()
+    with pytest.raises(OpenAlexBudgetExhausted, match="resets in 21.5 h"):
+        oa.search("x")
+    assert route.call_count == 1 and _time.monotonic() - t0 < 1

@@ -153,7 +153,8 @@ def create_mcp(
             "- S2 hits 403 intermittently. Switch to backend:\"openalex\" (general) or backend:\"europepmc\" (biomedical, returns full abstracts) for the rest of the session.\n"
             "- S2 misses landmark papers by keyword. Use backend:\"openalex\" for known-item retrieval.\n"
             "- S2 returns empty for AI/ML topics. Use backend:\"alphaxiv\" (arXiv full-text keyword search with page-numbered match snippets) or \"alphaxiv_embedding\" (semantic); results' arXiv:<id> paper_ids work with save_paper.\n"
-            "- S2 has no date/recency filtering. alphaXiv backends take published_after/published_before; use search_preprints for bioRxiv/medRxiv windows.\n"
+            "- Date bounds: search_papers takes published_after/published_before on s2, openalex and alphaxiv backends; use search_preprints for bioRxiv/medRxiv windows.\n"
+            "- OpenAlex is usage-metered: keyless $0.10/day (~100 searches). A budget 429 fails fast with the reset time; set OPENALEX_API_KEY (free, $1/day) to raise it.\n"
             "- PMC URLs blocked by CAPTCHA. Use fetch_paper via DOI instead.\n"
             "- CPIC PDF supplements not parseable. Use CPIC website HTML or Exa.\n"
             "- JCI DOIs (10.1515/jci-*) don't resolve. Use arXiv URLs directly."
@@ -192,8 +193,8 @@ def create_mcp(
                 benchmarks). "alphaxiv_embedding" is semantic search over
                 titles/abstracts (phrase the question in plain words). alphaXiv
                 pools are fixed server-side (~25 keyword, ~15 embedding).
-            published_after: Inclusive YYYY-MM-DD lower bound (alphaXiv backends only).
-            published_before: Inclusive YYYY-MM-DD upper bound (alphaXiv backends only).
+            published_after: Inclusive YYYY-MM-DD lower bound (all backends except europepmc).
+            published_before: Inclusive YYYY-MM-DD upper bound (all backends except europepmc).
             prioritize: "default", "recency", "historical", or "popular" ranking
                 (alphaXiv backends only).
         """
@@ -204,9 +205,11 @@ def create_mcp(
         used_backend = None
 
         is_alphaxiv = backend in ("alphaxiv", "alphaxiv_embedding")
-        if not is_alphaxiv and (published_after or published_before or prioritize != "default"):
-            return {"error": "published_after/published_before/prioritize are only supported by "
-                             "backend='alphaxiv' or 'alphaxiv_embedding'."}
+        if not is_alphaxiv and prioritize != "default":
+            return {"error": "prioritize is only supported by backend='alphaxiv' or 'alphaxiv_embedding'."}
+        if backend == "europepmc" and (published_after or published_before):
+            return {"error": "published_after/published_before are not supported by backend='europepmc'."}
+        dates = {"published_after": published_after, "published_before": published_before}
 
         if is_alphaxiv:
             strategy = "embedding" if backend == "alphaxiv_embedding" else "keyword"
@@ -231,10 +234,10 @@ def create_mcp(
                 return {"error": f"EuropePMC unavailable. ({e})"}
         elif backend == "openalex":
             try:
-                results = oa.search(query, limit=capped)
+                results = oa.search(query, limit=capped, **dates)
                 used_backend = "openalex"
-            except RetryError as e:
-                cause = e.last_attempt.exception() if e.last_attempt else e
+            except (RetryError, httpx.HTTPError) as e:
+                cause = e.last_attempt.exception() if isinstance(e, RetryError) and e.last_attempt else e
                 log.warning("OpenAlex search failed: %s", cause)
                 return {"error": f"OpenAlex unavailable. ({cause})"}
         else:
@@ -243,7 +246,7 @@ def create_mcp(
             # propagates un-wrapped and would otherwise bypass the fallback. S2
             # 403s are the single largest error class in the MCP logs (383).
             try:
-                results = s2.search(query, limit=capped)
+                results = s2.search(query, limit=capped, **dates)
                 used_backend = "s2"
             except (RetryError, httpx.HTTPError) as e:
                 cause = e.last_attempt.exception() if isinstance(e, RetryError) and e.last_attempt else e
@@ -253,7 +256,7 @@ def create_mcp(
                 # Fall back to OpenAlex (covers 403, 429, and 5xx)
                 log.info("S2 search failed (%s), falling back to OpenAlex", cause)
                 try:
-                    results = oa.search(query, limit=capped)
+                    results = oa.search(query, limit=capped, **dates)
                     used_backend = f"openalex (fallback: S2 unavailable, {type(cause).__name__})"
                 except (RetryError, httpx.HTTPError) as e2:
                     cause2 = e2.last_attempt.exception() if isinstance(e2, RetryError) and e2.last_attempt else e2
@@ -594,8 +597,8 @@ def create_mcp(
             log.info("Detected OpenAlex W-prefixed ID %s, resolving via OpenAlex", paper_id)
             try:
                 paper = oa.get_paper(paper_id)
-            except RetryError as e:
-                cause = e.last_attempt.exception() if e.last_attempt else e
+            except (RetryError, httpx.HTTPError) as e:
+                cause = e.last_attempt.exception() if isinstance(e, RetryError) and e.last_attempt else e
                 log.warning("OpenAlex get_paper failed: %s", cause)
                 return {"error": f"OpenAlex unavailable. ({cause})"}
             if paper is None:

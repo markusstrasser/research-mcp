@@ -15,8 +15,18 @@ from research_mcp.db import PaperDB
 OA_BASE = "https://api.openalex.org"
 
 
+class OpenAlexBudgetExhausted(httpx.HTTPStatusError):
+    """The daily usage budget is spent; retrying before the reset only burns time.
+
+    OpenAlex meters usage in USD since 2026: keyless $0.10/day (~100 searches),
+    free key $1/day. A budget 429 carries x-ratelimit-reset (seconds to reset).
+    """
+
+
 def _is_retryable(exc: BaseException) -> bool:
-    """Retry on 429 (rate limit) and 5xx server errors."""
+    """Retry on per-second 429s and 5xx; never on an exhausted daily budget."""
+    if isinstance(exc, OpenAlexBudgetExhausted):
+        return False
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
         return status == 429 or status >= 500
@@ -52,14 +62,23 @@ class OpenAlex:
         wait=wait_exponential(min=2, max=30),
         retry=retry_if_exception(_is_retryable),
     )
-    def search(self, query: str, limit: int = 10) -> list[dict]:
-        cache_key = f"openalex:search:{hashlib.md5(f'{query}:{limit}'.encode()).hexdigest()}"
+    def search(
+        self, query: str, limit: int = 10,
+        published_after: str | None = None, published_before: str | None = None,
+    ) -> list[dict]:
+        filters = ",".join(
+            f for f in (
+                f"from_publication_date:{published_after}" if published_after else "",
+                f"to_publication_date:{published_before}" if published_before else "",
+            ) if f
+        )
+        cache_key = f"openalex:search:{hashlib.md5(f'{query}:{limit}:{filters}'.encode()).hexdigest()}"
         cached = self.db.get_cache(cache_key)
         if cached is not None:
             return cached
         resp = self.client.get(
             "/works",
-            params={"search": query, "per_page": limit},
+            params={"search": query, "per_page": limit, **({"filter": filters} if filters else {})},
         )
         if not resp.is_success:
             self._raise_with_backoff(resp)
@@ -98,6 +117,17 @@ class OpenAlex:
 
     def _raise_with_backoff(self, resp: httpx.Response) -> None:
         if resp.status_code == 429:
+            reset = resp.headers.get("x-ratelimit-reset", "")
+            remaining_usd = resp.headers.get("x-ratelimit-remaining-usd", "")
+            if (reset.isdigit() and int(reset) > 60) or remaining_usd in ("0", "0.0", "0.00"):
+                hours = int(reset) / 3600 if reset.isdigit() else float("nan")
+                keyed = "api_key" in self.client.params
+                raise OpenAlexBudgetExhausted(
+                    f"OpenAlex daily budget exhausted ({'keyed' if keyed else 'keyless, $0.10/day'}); "
+                    f"resets in {hours:.1f} h. "
+                    + ("" if keyed else "Set OPENALEX_API_KEY (free key: $1/day)."),
+                    request=resp.request, response=resp,
+                )
             retry_after = resp.headers.get("Retry-After")
             wait_secs = int(retry_after) if retry_after and retry_after.isdigit() else 5
             time.sleep(min(wait_secs, 30))

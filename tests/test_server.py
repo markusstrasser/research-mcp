@@ -310,13 +310,27 @@ async def test_search_papers_alphaxiv_routes_with_controls(mcp):
 
 
 @pytest.mark.anyio
-async def test_search_papers_date_filter_rejected_off_alphaxiv(mcp):
+async def test_search_papers_prioritize_rejected_off_alphaxiv(mcp):
     async with Client(mcp) as client:
         result = await client.call_tool("search_papers", {
-            "query": "x", "backend": "openalex", "published_after": "2026-01-01",
+            "query": "x", "backend": "openalex", "prioritize": "recency",
         })
         data = json.loads(result.content[0].text)
     assert "only supported" in data["error"]
+
+
+@pytest.mark.anyio
+@respx.mock
+async def test_search_papers_dates_reach_s2_and_openalex(mcp):
+    s2_route = respx.get(f"{S2_BASE}/paper/search").mock(return_value=httpx.Response(200, json=FAKE_SEARCH))
+    oa_route = respx.get(f"{OA_BASE}/works").mock(return_value=httpx.Response(200, json=FAKE_OA_SEARCH))
+    async with Client(mcp) as client:
+        await client.call_tool("search_papers", {"query": "q", "published_after": "2026-08-01"})
+        await client.call_tool("search_papers", {"query": "q", "backend": "openalex",
+                                                 "published_after": "2026-08-01", "published_before": "2026-09-30"})
+    assert s2_route.calls.last.request.url.params["publicationDateOrYear"] == "2026-08-01:"
+    assert oa_route.calls.last.request.url.params["filter"] == (
+        "from_publication_date:2026-08-01,to_publication_date:2026-09-30")
 
 
 @pytest.mark.anyio

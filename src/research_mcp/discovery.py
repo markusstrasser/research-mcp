@@ -44,15 +44,19 @@ class SemanticScholar:
         wait=wait_exponential(min=2, max=30),
         retry=retry_if_exception(_is_retryable),
     )
-    def search(self, query: str, limit: int = 10) -> list[dict]:
-        cache_key = f"search:{hashlib.md5(f'{query}:{limit}'.encode()).hexdigest()}"
+    def search(
+        self, query: str, limit: int = 10,
+        published_after: str | None = None, published_before: str | None = None,
+    ) -> list[dict]:
+        dates = f"{published_after or ''}:{published_before or ''}" if (published_after or published_before) else ""
+        cache_key = f"search:{hashlib.md5(f'{query}:{limit}:{dates}'.encode()).hexdigest()}"
         cached = self.db.get_cache(cache_key)
         if cached is not None:
             return cached
-        resp = self.client.get(
-            "/paper/search",
-            params={"query": query, "limit": limit, "fields": S2_FIELDS},
-        )
+        params = {"query": query, "limit": limit, "fields": S2_FIELDS}
+        if dates:
+            params["publicationDateOrYear"] = dates  # inclusive YYYY-MM-DD:YYYY-MM-DD
+        resp = self.client.get("/paper/search", params=params)
         if not resp.is_success:
             self._raise_with_backoff(resp)
         payload = resp.json()
