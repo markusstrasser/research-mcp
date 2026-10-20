@@ -117,6 +117,7 @@ def extract(
             "image_count": result.get("image_count"),
             "remote": "modal",
             "llm_errors": result.get("llm_errors"),
+            "llm_request_count": result.get("llm_request_count"),
         },
     )
 

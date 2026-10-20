@@ -319,7 +319,7 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
         # exceptions) and returns {} for that block, keeping the non-LLM text.
         llm_error_lines = [
             line for line in (proc.stderr or "").splitlines()
-            if re.search(r"APIError|JSONDecodeError: .*Giving up|\bException: ", line)
+            if re.search(LLM_ERROR_PATTERN, line)
         ]
 
         meta: dict = {}
@@ -375,7 +375,26 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
         "meta": meta,
         "llm_errors": len(llm_error_lines),
         "llm_error_sample": llm_error_lines[:3],
+        # A use_llm parse that made no LLM request is a silent non-LLM parse.
+        "llm_request_count": _llm_requests(meta),
+        "stderr_tail": (proc.stderr or "")[-3000:],
     }
+
+
+# Marker's failed-LLM-call log lines. "inference failed" is the OpenAI service's form
+# (OpenRouter 402, key out of credits, 2026-10-20); before it was matched, every call
+# failed while llm_errors read 0.
+LLM_ERROR_PATTERN = (
+    r"APIError|JSONDecodeError: .*Giving up|\bException: |inference failed|"
+    r"LLM did not return a valid response"
+)
+
+
+def _llm_requests(meta: dict) -> int:
+    return sum(
+        int((page.get("block_metadata") or {}).get("llm_request_count") or 0)
+        for page in meta.get("page_stats") or []
+    )
 
 
 @app.local_entrypoint()
