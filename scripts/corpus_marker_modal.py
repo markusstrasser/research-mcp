@@ -1,4 +1,4 @@
-"""Marker 2 on Modal — GPU PDF → markdown with Gemini LLM cleanup.
+"""Marker 2 on Modal — GPU PDF → markdown with LLM cleanup (GPT-6 Luna via OpenRouter).
 
 Marker 2 (surya-ocr≥0.22) serves its VLM through vLLM. The stock backend
 spawns `docker run vllm/vllm-openai…`, which Modal containers cannot do.
@@ -7,9 +7,11 @@ the same container and point Marker at it with SURYA_INFERENCE_URL.
 
 Defaults (operator 2026-07-21):
   - marker-pdf ≥2.0, --mode balanced
-  - --use_llm with gemini-3.8-flash (thinking_budget=0). The secret's key was
-    dead for every October parse until 2026-10-14 (API_KEY_INVALID; Marker kept
-    its non-LLM text); llm_errors in the result is the check.
+  - --use_llm with GPT-6 Luna via OpenRouter (since 2026-10-20; key from the
+    openrouter-api-key secret). Gemini 3.8 Flash stays available with
+    parser_config llm_service=marker.services.gemini.GoogleGeminiService; its
+    key was dead until 2026-10-14 and hit the monthly spend cap 2026-10-20.
+    llm_errors in the result is the check.
   - L4 GPU (24 GB — T4 16 GB is tight for surya-ocr-2)
 
 Cost model (measured 2026-09-23, corpus-marker v4, 41-page PDF):
@@ -211,21 +213,27 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
         "use_llm": True,
         "extract_images": True,
         "mode": "balanced",
-        "llm_service": "marker.services.gemini.GoogleGeminiService",
-        # Flash 3 — never default to 2.5 (operator policy).
-        "gemini_model_name": "gemini-3.8-flash",
+        # GPT-6 Luna via OpenRouter (operator 2026-10-20, after the Gemini key hit its
+        # monthly spend cap): $0.10/$0.50 per M tokens against Gemini 3.8 Flash's
+        # $0.825/$4.125. Marker swallows API errors and falls back to the non-LLM
+        # parse, so llm_errors below is the only signal.
+        "llm_service": "marker.services.openai.OpenAIService",
+        "openai_model": "openai/gpt-6-luna",
+        "openai_base_url": "https://openrouter.ai/api/v1",
         "force_ocr": False,
         "redo_inline_math": False,
-        # Zero thinking tokens — measured no table-cell fidelity loss on
-        # marker 1.10; keep for 2.x until re-measured. See prior
-        # .scratch/marker-token-economics.md. Marker 2.0.0's GoogleGeminiService
-        # exposes only thinking_budget (no thinking_level); Gemini 3 still
-        # accepts it for backward compatibility (ai.google.dev/gemini-api/docs/
-        # gemini-3, read 2026-09-25). Marker swallows API errors and falls back
-        # to the non-LLM parse, so llm_errors below is the only signal.
-        "thinking_budget": 0,
         **parser_config,
     }
+    if "gemini" in str(cfg.get("llm_service", "")).lower():
+        # Gemini on request: Flash 3, never 2.5 (operator policy). Zero thinking
+        # tokens — measured no table-cell fidelity loss on marker 1.10; Marker
+        # 2.0.0's GoogleGeminiService exposes only thinking_budget (read
+        # ai.google.dev/gemini-api/docs/gemini-3, 2026-09-25).
+        cfg.setdefault("gemini_model_name", "gemini-3.8-flash")
+        cfg.setdefault("thinking_budget", 0)
+        for k in ("openai_model", "openai_base_url"):
+            if k not in parser_config:
+                cfg.pop(k, None)
 
     if not os.environ.get("GOOGLE_API_KEY") and os.environ.get("GEMINI_API_KEY"):
         os.environ["GOOGLE_API_KEY"] = os.environ["GEMINI_API_KEY"]
