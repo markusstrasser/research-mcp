@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from contextlib import asynccontextmanager
@@ -1232,27 +1233,31 @@ def create_mcp(
 
 
 def _load_home_env() -> None:
-    """Backfill os.environ from ~/.env (`export KEY=value` lines).
+    """Backfill os.environ from the keychain secret store, scoped as shells see it.
 
-    MCP clients that spawn this server without an env block (codex's
-    config.toml, unlike Claude's .mcp.json) otherwise run keyless: every
-    codex verify_claim call 2026-07-03→17 failed with "Exa not configured".
-    Explicit environment always wins — values are setdefault only.
+    MCP clients that spawn this server without the keys (codex's config.toml passes
+    only its env_vars list) otherwise run keyless: every codex verify_claim call
+    2026-07-03→17 failed with "Exa not configured". ~/.env was the source until the
+    store moved to the keychain (2026-10-24); the store's own loader and policy run
+    here so metered LLM keys keep their _METERED names. Explicit environment always
+    wins — values are setdefault only.
     """
-    env_file = Path.home() / ".env"
-    try:
-        lines = env_file.read_text().splitlines()
-    except OSError:
+    scripts = Path.home() / "dotfiles" / "scripts"
+    if not (scripts / "secret-env-load.sh").exists():
+        log.warning("[DEGRADED] keychain secret store loader not found; running with the inherited environment only")
         return
-    for line in lines:
-        line = line.strip()
-        if line.startswith("export "):
-            line = line[len("export "):]
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key, value = key.strip(), value.strip().strip("'\"")
-        if key and value:
+    script = (
+        f"source {scripts / 'secret-env-policy.sh'} && source {scripts / 'secret-env-load.sh'}"
+        " && secret_env_load && scope_secret_env && env -0"
+    )
+    try:
+        out = subprocess.run(["/bin/zsh", "-f", "-c", script], capture_output=True, timeout=30, check=True).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.warning("[DEGRADED] keychain secret store unreadable (%s); running with the inherited environment only", type(exc).__name__)
+        return
+    for record in out.decode().split("\0"):
+        key, sep, value = record.partition("=")
+        if sep and key and value and any(t in key for t in ("KEY", "TOKEN", "SECRET")):
             os.environ.setdefault(key, value)
 
 
