@@ -28,6 +28,21 @@ logger = logging.getLogger(__name__)
 
 _APP_NAME = "corpus-marker"
 _FN_NAME = "extract_pdf"
+_OPENROUTER_URL = "https://openrouter.ai/api/v1"
+_OPENAI_SERVICE = "marker.services.openai.OpenAIService"
+
+
+def _remote_config(parser_config: Optional[dict]) -> dict:
+    config = dict(parser_config or {})
+    if (
+        config.get("use_llm", True)
+        and config.get("llm_service", _OPENAI_SERVICE) == _OPENAI_SERVICE
+        and config.get("openai_base_url", _OPENROUTER_URL) == _OPENROUTER_URL
+    ):
+        config.setdefault("llm_service", _OPENAI_SERVICE)
+        config.setdefault("openai_base_url", _OPENROUTER_URL)
+        config.setdefault("openai_model", "openai/gpt-6.2-sol")
+    return config
 
 
 def _lookup_fn():
@@ -72,7 +87,7 @@ def extract(
     pdf_bytes = pdf_path.read_bytes()
 
     fn = _lookup_fn()
-    result = fn.remote(pdf_bytes, parser_config or {})
+    result = fn.remote(pdf_bytes, _remote_config(parser_config))
 
     if not result.get("ok"):
         raise RuntimeError(
@@ -81,7 +96,7 @@ def extract(
         )
 
     if result.get("llm_errors"):
-        # The parse succeeded but some blocks lost their Gemini cleanup.
+        # The parse succeeded but some blocks lost their LLM cleanup.
         logger.warning(
             "[DEGRADED] marker-modal: %d failed LLM calls on %s; sample: %s",
             result["llm_errors"], pdf_path.name, result.get("llm_error_sample"),
@@ -138,8 +153,9 @@ def extract_batch_remote(
     """
     fn = _lookup_fn()
     pdf_bytes_iter = list(pdf_bytes_iter)
+    config = _remote_config(parser_config)
     args = [
-        (b, {**(parser_config or {}), "_batch_index": idx})
+        (b, {**config, "_batch_index": idx})
         for idx, b in enumerate(pdf_bytes_iter)
     ]
     # starmap unpacks (bytes, dict) tuples into the function's two args.

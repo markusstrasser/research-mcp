@@ -20,7 +20,7 @@ Tool picks (Marker 2.0 upgrade 2026-07-21; prior-art May-2026 GPL/MPS notes supe
 * AGPL is OK for local-only personal use (per SCHEMA.md license invariant).
   Must NOT be deployed behind a public network endpoint.
 † Marker 2 code is Apache-2.0 (weights OpenRAIL-M). Default papers/preprints
-  path is Modal L4 + `--mode balanced` + Gemini 3 Flash cleanup. Needs network
+  path is Modal L4 with balanced mode and GPT-6.2 Sol cleanup via OpenRouter. Needs network
   — pass `--parser mineru` or `--parser marker` (local text-layer) offline.
 
 Opt-in parsers (NOT in DEFAULT_PARSER; pass via `--parser <name>`):
