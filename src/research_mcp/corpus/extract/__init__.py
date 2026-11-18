@@ -26,7 +26,7 @@ Tool picks (Marker 2.0 upgrade 2026-07-21; prior-art May-2026 GPL/MPS notes supe
 Opt-in parsers (NOT in DEFAULT_PARSER; pass via `--parser <name>`):
   - `marker`             Local Marker 2; default fast+disable_ocr (no VLM/LLM).
                          Install: `uv tool install 'marker-pdf>=2.0.0'`.
-  - `gpt-vision`         LLM fallback (GPT-6 Luna via llmx) for PDFs the local parsers fail.
+  - `gpt-vision`         LLM fallback (GPT-6.2 Sol via llmx) for PDFs the local parsers fail.
   - `liteparse`          Apache-2.0; Rust, model-free. Flat text only (no
                          structure) — fast text-layer extraction + office docs,
                          and a cheap scan-vs-digital preflight (extras

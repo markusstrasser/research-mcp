@@ -2,11 +2,10 @@
 
 Use only when the default parser (marker-modal) produced no text. Pages are
 rendered with PyMuPDF and transcribed in chunks by `llmx vision`; the codex
-subscription route takes images, not PDFs. GPT-6 Luna at low effort is the
-default; GPT-6.1 Sol takes over a chunk when Luna's plan limit is hit (llmx
-exit 6).
+subscription route takes page images. GPT-6.2 Sol at low effort is the default.
+GPT-6.2 Astra takes over a chunk on a Sol plan limit (llmx exit 6).
 
-Model choice, measured 2026-10-14 on 3 pages of Priori 2003 (NEJM) against the
+Prior model comparison, measured 2026-10-14 on 3 pages of Priori 2003 (NEJM) against the
 PDF text layer: Luna number recall 0.872 / precision 0.996, word recall 0.881,
 76 s, 32.7k in / 3.2k out tokens; Sol 0.888 / 1.000, 0.882, 128 s, 55.6k in /
 5.2k out. Equal quality, so the cheaper and faster model leads.
@@ -26,8 +25,8 @@ from typing import Optional
 from . import ExtractResult
 from ._common import config_md5
 
-_DEFAULT_MODEL = "gpt-6-luna"
-_FALLBACK_MODEL = "gpt-6.1-sol"
+_DEFAULT_MODEL = "gpt-6.2-sol"
+_FALLBACK_MODEL = "gpt-6.2-astra"
 _DEFAULT_EFFORT = "low"
 _PAGES_PER_CALL = 4
 _DPI = 150

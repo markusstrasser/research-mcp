@@ -1,4 +1,4 @@
-"""Marker 2 on Modal — GPU PDF → markdown with LLM cleanup (GPT-6 Luna via OpenRouter).
+"""Marker 2 on Modal — GPU PDF → markdown with LLM cleanup (GPT-6.2 Sol via OpenRouter).
 
 Marker 2 (surya-ocr≥0.22) serves its VLM through vLLM. The stock backend
 spawns `docker run vllm/vllm-openai…`, which Modal containers cannot do.
@@ -7,7 +7,7 @@ the same container and point Marker at it with SURYA_INFERENCE_URL.
 
 Defaults (operator 2026-07-21):
   - marker-pdf ≥2.0, --mode balanced
-  - --use_llm with GPT-6 Luna via OpenRouter (since 2026-10-20; key from the
+  - --use_llm with GPT-6.2 Sol via OpenRouter (since 2026-10-20; key from the
     openrouter-api-key secret). Gemini 3.8 Flash stays available with
     parser_config llm_service=marker.services.gemini.GoogleGeminiService; its
     key was dead until 2026-10-14 and hit the monthly spend cap 2026-10-20.
@@ -213,12 +213,11 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
         "use_llm": True,
         "extract_images": True,
         "mode": "balanced",
-        # GPT-6 Luna via OpenRouter (operator 2026-10-20, after the Gemini key hit its
-        # monthly spend cap): $0.10/$0.50 per M tokens against Gemini 3.8 Flash's
-        # $0.825/$4.125. Marker swallows API errors and falls back to the non-LLM
-        # parse, so llm_errors below is the only signal.
+        # GPT-6.2 Sol via OpenRouter. Its standard $2/$10 per M tokens is
+        # higher than the former Luna route. Marker falls back to the non-LLM
+        # parse on provider errors, which are surfaced in llm_errors.
         "llm_service": "marker.services.openai.OpenAIService",
-        "openai_model": "openai/gpt-6-luna",
+        "openai_model": "openai/gpt-6.2-sol",
         "openai_base_url": "https://openrouter.ai/api/v1",
         "force_ocr": False,
         "redo_inline_math": False,
@@ -259,7 +258,7 @@ def extract_pdf(pdf_bytes: bytes, parser_config: dict | None = None) -> dict:
 
         cfg_path = td_path / "marker_config.json"
         run_cfg = dict(cfg_keys)
-        # OpenAI-compatible service (e.g. GPT-6 Luna via OpenRouter): the key comes from
+        # OpenAI-compatible service (e.g. GPT-6.2 Sol via OpenRouter): the key comes from
         # the Modal secret and stays out of cfg_md5 and the parser id.
         if "openai" in str(run_cfg.get("llm_service", "")).lower():
             key_var = "OPENROUTER_API_KEY" if "openrouter" in str(run_cfg.get("openai_base_url", "")) else "OPENAI_API_KEY"

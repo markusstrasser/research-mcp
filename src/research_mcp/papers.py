@@ -312,7 +312,7 @@ def extract_text(paper_id: str) -> tuple[str, str]:
     Resolution order (Phase 1.5 of substrate-migration plan):
       1. Any ``parsed.<parser_id>/page.md`` from a local extractor (mineru,
          pymupdf4llm, trafilatura) — first found wins.
-      2. research_mcp.corpus.extract.pdf_llm fallback (GPT-6 Luna vision via llmx).
+      2. research_mcp.corpus.extract.pdf_llm fallback (GPT-6.2 Sol vision via llmx).
       3. PyMuPDF raw text — last-resort offline.
     """
     rec = corpus_store().get(paper_id)  # raises PaperNotFoundError on miss
