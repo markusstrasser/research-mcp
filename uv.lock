@@ -3003,7 +3003,7 @@ requires-dist = [
     { name = "duckdb", specifier = ">=2.0" },
     { name = "exa-py", specifier = ">=2.6" },
     { name = "fastmcp", specifier = ">=3.4.2,<4.0" },
-    { name = "google-genai", specifier = ">=2.8" },
+    { name = "google-genai", specifier = ">=2.8,<3" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "modal", specifier = ">=1.6.1" },
     { name = "platformdirs", specifier = ">=4.0" },
