@@ -59,7 +59,9 @@ EMPTY_BODY_THRESHOLD = 500  # characters (stripped)
 # 2026-06-17. Single-sourced here so the ingest write-gate and the advisory report agree.
 _BOT_CHALLENGE_RE = re.compile(
     r"checking your browser|enable javascript|cloudflare|captcha|just a moment|"
-    r"are you a robot|verifying you are human",
+    r"are you a robot|verifying you are human|"
+    r"(?:^|\n)cookies must be enabled\s+enable cookies for\s+\S+\s+"
+    r"and reload this page to continue\.?\s*$",
     re.I,
 )
 

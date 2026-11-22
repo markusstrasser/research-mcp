@@ -660,18 +660,20 @@ def _ingest_html_bytes(
         extra_metadata={"source_url": url, **(extra_metadata or {})},
     )
 
-    # Save raw HTML (the parse input) before committing metadata.
-    (p_path / "source.html").write_bytes(html_bytes)
-
-    # Parse before committing metadata.json (same partial-write fix as
-    # ingest_pdf): a parse failure leaves source.html + no metadata.json rather
-    # than a record claiming a parse it doesn't have.
+    # Keep the first capture for diagnosis. A rejected refresh must leave
+    # the raw input for the currently published parse intact.
+    source_path = p_path / "source.html"
+    has_previous_html = source_path.is_file()
+    if not has_previous_html:
+        source_path.write_bytes(html_bytes)
     result = html_trafilatura.extract_from_bytes(
         html_bytes,
         parser_config=parser_config,
         url=url,
     )
     parsed_dir = _write_parsed(p_path, result, source="html")
+    if has_previous_html:
+        source_path.write_bytes(html_bytes)
 
     metadata["parsed_sha256"] = (parsed_dir / "parsed.sha256").read_text().strip()
     metadata["parser"] = json.loads((parsed_dir / "parser.json").read_text())
