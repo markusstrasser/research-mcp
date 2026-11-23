@@ -1204,7 +1204,7 @@ def create_mcp(
         Use for: comprehensive literature surveys, multi-source investigations,
         questions requiring synthesis across many web sources.
 
-        Do NOT use for: quick factual lookups (use perplexity_ask), single-paper
+        Do NOT use for: quick factual lookups (use verify_claim or Exa), single-paper
         questions (use ask_papers), or time-sensitive queries (<30s needed).
 
         Args:
