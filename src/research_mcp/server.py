@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from contextlib import asynccontextmanager
@@ -1261,7 +1262,32 @@ def _load_home_env() -> None:
             os.environ.setdefault(key, value)
 
 
+def _isolate_stdio_transport():
+    """Reserve the real stdout for JSON-RPC; send every other write to stderr.
+
+    stdout is the stdio transport channel, so a stray print() (the corpus code
+    prints progress) corrupts the protocol. A per-call redirect_stdout would race
+    with worker threads, so redirect at the descriptor level: the transport gets
+    a private dup of fd 1, fd 1 and sys.stdout become stderr (this also covers
+    child processes and C extensions).
+    """
+    import io
+    from functools import partial
+
+    import anyio
+    from fastmcp.server.mixins import transport
+    from mcp.server.stdio import stdio_server
+
+    sys.stdout.flush()
+    rpc_fd = os.dup(1)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    rpc_out = anyio.wrap_file(io.TextIOWrapper(os.fdopen(rpc_fd, "wb"), encoding="utf-8"))
+    transport.stdio_server = partial(stdio_server, stdout=rpc_out)
+
+
 def main():
     _load_home_env()
     mcp = create_mcp()
+    _isolate_stdio_transport()
     mcp.run()
