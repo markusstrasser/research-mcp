@@ -36,7 +36,7 @@ def test_single_and_batch_pin_the_remote_default(monkeypatch, tmp_path):
     {
         "llm_service": "marker.services.openai.OpenAIService",
         "openai_base_url": "https://openrouter.ai/api/v1",
-        "openai_model": "openai/gpt-6.2-astra",
+        "openai_model": "openai/gpt-6.3-astra",
     },
     {"llm_service": "marker.services.gemini.GoogleGeminiService"},
     {"openai_base_url": "https://api.openai.com/v1"},

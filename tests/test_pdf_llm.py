@@ -49,8 +49,8 @@ def test_chunks_pages_and_joins_in_order(tmp_path, monkeypatch):
 def test_plan_limit_falls_back_to_sol(tmp_path, monkeypatch):
     calls = _fake_llmx(monkeypatch, lambda m, imgs: (6, "") if m == "gpt-6.2-sol" else (0, "text"))
     result = pdf_llm.extract(_pdf(tmp_path, 2))
-    assert [m for m, _ in calls] == ["gpt-6.2-sol", "gpt-6.2-astra"]
-    assert result.extras == {"models_used": ["gpt-6.2-astra"]}
+    assert [m for m, _ in calls] == ["gpt-6.2-sol", "gpt-6.3-astra"]
+    assert result.extras == {"models_used": ["gpt-6.3-astra"]}
 
 
 def test_failed_chunk_fails_extraction(tmp_path, monkeypatch):
