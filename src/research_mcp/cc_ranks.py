@@ -1,7 +1,7 @@
 """Common Crawl domain-rank lookup — cheap authority signal for web sources.
 
-Reads ``~/.cache/cc-domain-ranks/latest.parquet``, populated by meta's
-``just cc-ranks-refresh``. Returns None when the cache is missing — callers
+Reads ``~/.cache/cc-domain-ranks/latest.parquet``, populated by
+``scripts/cc-domain-ranks.sh refresh``. Returns None when the cache is missing — callers
 should degrade gracefully (the feature is advisory, not required).
 
 The ranks file stores ``host_rev`` in reverse-label form (``com.google``).

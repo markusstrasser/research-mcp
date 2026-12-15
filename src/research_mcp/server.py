@@ -1033,7 +1033,7 @@ def create_mcp(
         a top10k domain is a mainstream site, a tail domain is obscure.
 
         Requires the ranks parquet cache (one-time ~2.4GB download). If missing,
-        returns a hint to run `just cc-ranks-refresh` in the meta repo.
+        returns a hint to run `scripts/cc-domain-ranks.sh refresh` in this repo.
 
         Tiers: top10k, top100k, top1m, tail, unranked (not in dataset).
 
@@ -1044,7 +1044,7 @@ def create_mcp(
         if result is None:
             return {
                 "error": "cc_ranks_cache_missing",
-                "hint": "Run `just cc-ranks-refresh` in ~/Projects/agent-infra to populate ~/.cache/cc-domain-ranks/latest.parquet",
+                "hint": "Run `~/Projects/research-mcp/scripts/cc-domain-ranks.sh refresh` to populate ~/.cache/cc-domain-ranks/latest.parquet",
             }
         return result
 
